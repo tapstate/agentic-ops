@@ -17,10 +17,11 @@ import json
 import os
 import subprocess
 import sys
+import stat
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from workflow import station_operation, task_store  # noqa: E402
+from workflow import execution, station_layout, station_operation, task_store  # noqa: E402
 from workflow import project_rules, station_context  # noqa: E402
 from bootstrap import shared_repositories  # noqa: E402
 from bootstrap.product_version import describe  # noqa: E402
@@ -345,33 +346,80 @@ class _null_context:
         return False
 
 
-def command_status(args, product_root):
-    station = Path(args.station).resolve()
+def station_info(station, product_root, registered, version):
+    """瞬时只读观察；接管方仍须持锁复核。"""
+    station = Path(station).resolve()
     with StationDirectory(station) as tree:
         require_tracked(product_root, station, tree)
         binding = tree.read_json(Path(STATE_DIRECTORY) / "station.json", "工位绑定")
         epoch = require_station_can_adopt(product_root, station)
-        current = task_store.read_current(station)["current"]
+        state = task_store.read_current(station)
+        current = state["current"]
+        control = state.get("execution_control")
+        execution.validate(control)
+        other_executor = bool(control and control["session_id"] != os.environ.get(execution.SESSION_ENV))
+        operation = station_operation.read(station)
+    pending = None
+    if operation and operation["status"] != "done":
+        pending = {key: operation[key] for key in ("operation_id", "kind", "status", "run_id")}
     task = None if current is None else {"issue_key": current["issue_key"], "run_id": current["run_id"],
                                         "status": current["outcome"], "stage": current["stage"]}
-    info = {"station": str(station), "station_id": binding["station_id"],
-            "product_root": binding["product_root"], "product_version": describe(product_root, allow_dirty=True),
+    return {"station": str(station), "station_id": binding["station_id"],
+            "product_root": binding["product_root"], "product_version": version,
             "project": binding["project"], "agents": binding["agents"],
             "source_pool": binding["source_pool"], "station_state_epoch": epoch,
-            "registered": str(station) in load_registry(product_root), "task": task}
+            "registered": registered, "task": task, "pending_operation": pending,
+            "claimed_by_other_session": other_executor,
+            "available_for_takeover": registered and current is None and pending is None and not other_executor}
+
+
+def disk_usage(path):
+    # du -P 按目录分配块统计，不跟随链接；写时复制与共享池不可跨行相加。
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return {"status": "missing"}
+    except OSError:
+        return {"status": "unreadable"}
+    if not stat.S_ISDIR(mode):
+        return {"status": "invalid"}
+    result = subprocess.run(["du", "-skx", str(path)], capture_output=True)
+    if result.returncode or not result.stdout.split() or not result.stdout.split()[0].isdigit():
+        return {"status": "unreadable"}
+    return {"status": "measured", "allocated_kib": int(result.stdout.split()[0])}
+
+
+def command_status(args, product_root):
+    station = Path(args.station).resolve()
+    registered = str(station) in load_registry(product_root)
+    info = station_info(station, product_root, registered, describe(product_root, allow_dirty=True))
+    task = info["task"]
+    if args.disk_usage:
+        info["disk_usage"] = {
+            role: disk_usage(station / station_layout.name(role, product_root))
+            for role in ("repositories", "task-runtime")}
+        info["disk_usage"]["shared_source_pool"] = disk_usage(Path(info["source_pool"]))
+
     if args.json:
         print(json.dumps(info, ensure_ascii=False, indent=2))
         return
     rows = [("工位", info["station"]), ("工位标识", info["station_id"]),
                          ("绑定应用", info["product_root"]), ("应用版本", info["product_version"]),
                          ("项目", info["project"]), ("Agent", ",".join(info["agents"])),
-                         ("源码池", info["source_pool"]), ("状态代际", epoch),
+                         ("源码池", info["source_pool"]), ("状态代际", info["station_state_epoch"]),
                          ("登记", "已登记" if info["registered"] else "未登记")]
     if task is None:
-        rows.append(("当前任务", "无（空闲）"))
+        rows.append(("当前任务", "无（空闲）" if info["available_for_takeover"] else "无（不可分配）"))
     else:
         rows.extend((("当前任务", task["issue_key"]), ("运行", task["run_id"]),
                      ("状态", task["status"]), ("阶段", task["stage"])))
+    if info["pending_operation"]:
+        rows.append(("在途操作", info["pending_operation"]["operation_id"]))
+    if info["claimed_by_other_session"]:
+        rows.append(("执行占用", "其它会话"))
+    if args.disk_usage:
+        for role, usage in info["disk_usage"].items():
+            rows.append((role, str(usage.get("allocated_kib")) + " KiB" if usage["status"] == "measured" else usage["status"]))
     # 固定标签由中文和 ASCII 构成；中文占两个终端列，不能用字符数补齐。
     def label_width(label):
         return sum(1 if ord(char) < 128 else 2 for char in label)
@@ -382,6 +430,23 @@ def command_status(args, product_root):
 
 def command_list(args, product_root):
     stations = load_registry(product_root)
+    if args.json:
+        version = describe(product_root, allow_dirty=True)
+        rows = []
+        for item in stations:
+            state, reason = binding_status(product_root, item)
+            if state == "tracked" and str(Path(item).resolve()) != item:
+                reason = "登记路径已漂移"
+            elif state == "tracked":
+                try:
+                    rows.append(station_info(item, product_root, True, version))
+                    continue
+                except (ValueError, OSError, KeyError, TypeError, AttributeError):
+                    reason = "兼容性或任务操作记录无法核验；请对该工位单独运行 status"
+            rows.append({"station": item, "available_for_takeover": False,
+                         "reason": reason})
+        print(json.dumps(rows, ensure_ascii=False))
+        return
     if not stations:
         print("没有已登记工位")
         return
@@ -549,10 +614,11 @@ def parser():
     commands.add_parser("initialize")
     commands.add_parser("register").add_argument("--station", required=True)
     commands.add_parser("pending").add_argument("--product-ref", required=True)
-    commands.add_parser("list")
+    commands.add_parser("list").add_argument("--json", action="store_true", help="逐工位查询当前任务、在途操作与可接管状态")
     status = commands.add_parser("status", help="只读查看工位、绑定应用和当前任务基本信息")
     status.add_argument("--station", required=True)
     status.add_argument("--json", action="store_true", help="输出基本信息 JSON，不展开任务事实或秘密")
+    status.add_argument("--disk-usage", action="store_true", help="额外扫描源码、运行目录和共享源码池的分配块")
     identity = commands.add_parser("identity")
     identity.add_argument("--station", required=True)
     for name in ("prune", "repair", "purge"):

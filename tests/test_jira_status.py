@@ -334,6 +334,17 @@ class JiraStatusTests(unittest.TestCase):
                                  "to": {"id": "20", "name": "In Progress"},
                                  "fields": {"fixVersions": {"required": required}}}]}
 
+    def test_pr_read_request_uses_target_form_and_keeps_missing_fields_unknown(self):
+        form = {"transitions": [
+            {"id": "131", "to": {"name": "Pull Request Submitted"}, "fields": {"customfield_88888": {}}},
+            {"id": "100", "to": {"name": "Other"}, "fields": {"customfield_99999": {}}}]}
+        request = jira_status.pr_read_request(self.base, self.task, form)
+        self.assertTrue(request["form_observed"])
+        self.assertTrue({"customfield_88888", "customfield_10372", "issuetype", "versions"} <= set(request["fields"]))
+        self.assertTrue({"customfield_99999", "*all", "comment"}.isdisjoint(request["fields"]))
+        del form["transitions"][0]["fields"]
+        self.assertFalse(jira_status.pr_read_request(self.base, self.task, form)["form_observed"])
+
     def feature_snapshot(self):
         self.task["task_class"] = "feature_change"
         save_station_task(self.base, self.task)

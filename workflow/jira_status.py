@@ -212,6 +212,33 @@ def transition_for(snapshot, rule):
     return None
 
 
+def pr_read_request(base, task, forms):
+    """从真实提审表单和项目规则导出 issue 查询字段；本动作只读。"""
+    from workflow import jira_collect
+    if not isinstance(forms, dict):
+        raise ValueError("转换响应必须是包含 transitions 的原生对象")
+    rule = config(base, task).get("attempts", {}).get("pr_submitted")
+    if not rule:
+        raise ValueError("此任务类型没有配置提审转换")
+    target = transition_for(forms, rule)
+    fields = {"project", "issuetype", "status", "assignee", "versions", "fixVersions", "issuelinks"}
+    form_fields = target.get("fields") if target else None
+    if isinstance(form_fields, dict):
+        fields.update(form_fields)
+    _, spec = jira_collect.config(base, task)
+    required = rule.get("field_requirements", [])
+    for logical, field in spec["fields"].items():
+        key = field.get("jira_id")
+        if key and (logical in required or field["collect_at"] == "pr_review" or key in fields):
+            fields.add(key)
+            condition = field["required_when"]
+            if isinstance(condition, dict):
+                fields.add(condition["field"])
+            fields.update(path.split(".")[1] for path in field["depends_on"] if path.startswith("jira."))
+    return {"issue_key": task["issue_key"], "fields": sorted(fields),
+            "transition_id": rule["transition_id"], "form_observed": isinstance(form_fields, dict)}
+
+
 def delivery_ready(base, task, trigger, snapshot):
     """交付状态沿用真实 PR/完成检查，不以 Jira 状态或检查点名称代替合并。"""
     from workflow import repair_delivery, station, pr_ready
@@ -594,6 +621,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     p = sub.add_parser("prepare")
+    p.add_argument("--brief", action="store_true", help="只展开本次转换的结果与缺项；完整决定仍在原操作中")
     p.add_argument("--expected-run-id", required=True)
     p.add_argument("--issue-key", required=True)
     p.add_argument("--trigger", required=True)
@@ -619,10 +647,22 @@ def main():
         p.add_argument("--checkpoint", choices=("intake", "design_review", "acceptance", "pr_review", "transition"), required=True)
         p.add_argument("--input", required=True)
         p.add_argument("--dir", default=".")
+    p = sub.add_parser("pr-read-request", help="根据提审表单生成定向字段请求")
+    p.add_argument("--issue-key", required=True)
+    p.add_argument("--expected-run-id", required=True)
+    p.add_argument("--input", help="含原生 transitions.fields 的 JSON 文件；省略时先取得目标转换 ID")
+    p.add_argument("--dir", default=".")
     args = parser.parse_args()
     try:
         task_store.station_project(args.dir)
         issue = task_store.resolve_issue(args.dir, args.issue_key)
+        if args.command == "pr-read-request":
+            task = task_store.read_task(args.dir, issue)
+            if task["run_id"] != args.expected_run_id:
+                raise ValueError("当前 run 与预期不符")
+            result = pr_read_request(args.dir, task, json.loads(Path(args.input).read_text()) if args.input else {})
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         with task_store.task_run_lock(args.dir, issue, execution=args.command != "status", ownership=args.command not in ("complete", "readback_fields")):
             task = task_store.read_task(args.dir, issue)
             if args.command != "status":
@@ -649,6 +689,11 @@ def main():
                         snapshot, proposals, document["field_digests"], document["proof"])
             elif args.command == "prepare":
                 result = prepare(args.dir, issue, args.trigger, read_input(args.input), args.operation_id)
+                if args.brief and result.get("decision_packet"):
+                    packet = result["decision_packet"]
+                    result = {key: value for key, value in result.items() if key not in ("decision_packet", "request")}
+                    result["decision_packet"] = {key: packet[key] for key in ("pending", "unknown", "source_ref")}
+                    result["details"] = "jira_status.py status 按原 operation_id 读取完整记录，无需重发 prepare"
             elif args.command == "complete":
                 result = complete(args.dir, issue, args.trigger, args.outcome, read_input(args.input), args.message, args.operation_id)
             else:

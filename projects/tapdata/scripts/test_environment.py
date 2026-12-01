@@ -438,21 +438,34 @@ class Environment:
             raise EnvironmentError("工位没有可核验的 Git 源码")
         return result
 
-    def reusable_build(self, config, source):
+    def reusable_build(self, config, source, *, explain=False):
         """只复用已完成真实验证且源码、参数、全部产物一致的完整候选。"""
         # 通用旧配方没有工具链复用合同；只让业务入口核验自己的候选。
-        if len(config["build"]) != 1:
+        def miss(reason):
+            if explain:
+                print("[环境构建] 需要重建：" + reason, file=sys.stderr)
             return None
+
+        if len(config["build"]) != 1:
+            return miss("配方未使用支持复用的业务构建入口")
         argv = config["build"][0]["argv"]
         if len(argv) < 2 or not argv[1].endswith("/build/build.sh") or "--output-dir" not in argv:
-            return None
+            return miss("配方未使用支持复用的业务构建入口")
+        reasons = set()
         for candidate in sorted((self.root / "builds").glob("*"), reverse=True):
             path = candidate / "build-record.json"
             if candidate.is_symlink() or not path.is_file():
                 continue
             record = read_json(path)
-            if not record.get("validated") or record.get("build_config") != config or record.get("source") != source:
+            if not record.get("validated"):
                 continue
+            if record.get("build_config") != config:
+                reasons.add("构建配置不同")
+                continue
+            if record.get("source") != source:
+                reasons.add("源码指纹不同")
+                continue
+            reasons.add("制品清单或摘要不匹配")
             bundle = candidate / "bundle"
             files = list(bundle.rglob("*"))
             if any(p.is_symlink() for p in files):
@@ -461,7 +474,7 @@ class Environment:
                       for p in files if p.is_file()}
             if hashes and hashes == record.get("files"):
                 return candidate, record
-        return None
+        return miss("、".join(sorted(reasons)) if reasons else "没有已验证的构建记录")
 
     def build(self, config):
         if not config["build"] or not config["assets"]:
@@ -472,7 +485,7 @@ class Environment:
         if self.root.exists() and not self.state() and (not owner.is_file() or read_json(owner).get("station_id") != self.identity):
             raise EnvironmentError("构建现场归属不明，不覆盖已有目录")
         write_json(owner, {"station_id": self.identity})
-        previous = self.reusable_build(config, before)
+        previous = self.reusable_build(config, before, explain=True)
         if previous:
             candidate, record = previous
             step = config["build"][0]
@@ -485,6 +498,7 @@ class Environment:
             verified = self.reusable_build(config, before)
             if result.returncode or self.snapshot() != before or not verified or verified[0] != candidate:
                 raise EnvironmentError("业务入口未确认候选复用；保留现场，不部署")
+            print("[环境构建] 业务入口已确认复用，源码、配置和制品摘要已回读", file=sys.stderr)
             record["mongo_preflight"] = self.probe(config, candidate / "bundle", [])
             write_json(candidate / "build-record.json", record)
             return candidate, record
@@ -603,12 +617,46 @@ class Environment:
             return {"deferred": "宿主机探测未完成，仍需容器连接核验"}
         return json.loads(output)
 
+    def monitoring_nodes(self, config, nodes):
+        if not config.get("fe_heartbeat") or config.get("external_tm_url"):
+            return nodes
+        result = []
+        seen = set()
+        for node in nodes:
+            if "FE" not in node["components"]:
+                result.append(node)
+                continue
+            # 本地 FE 从其持久工作目录读写 agent.yml；Launcher UUID 属于另一条心跳。
+            if not NAME.fullmatch(node["name"]):
+                raise EnvironmentError("本地 FE 节点名称无效")
+            path = self.root / "nodes" / node["name"] / "work/agent.yml"
+            if path.resolve() != path or not path.is_file():
+                raise EnvironmentError("本地 FE 身份尚无法核验：" + node["name"])
+            try:
+                with path.open("rb") as stream:
+                    content = stream.read(513)
+            except OSError as error:
+                raise EnvironmentError("本地 FE 身份不可读：" + node["name"]) from error
+            # 只接收引擎 AgentUtil 生成的单键 UUID，兼容块式和行内 YAML。
+            value = content.strip()
+            if value.startswith(b"{") and value.endswith(b"}"):
+                value = value[1:-1].strip()
+            match = re.fullmatch(rb"agentId:\s*([a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})", value)
+            if len(content) > 512 or not match:
+                raise EnvironmentError("本地 FE 身份格式无法核验：" + node["name"])
+            engine_id = match[1].decode("ascii")
+            if engine_id in seen:
+                raise EnvironmentError("本地 FE 身份重复：" + node["name"])
+            seen.add(engine_id)
+            result.append(dict(node, engine_id=engine_id))
+        return result
+
     def probe(self, config, bundle, nodes):
         snapshot = bundle.parent / "secrets/mongodb-uri"
         uri = snapshot.read_text().strip() if nodes and snapshot.is_file() else self.secret(config)[1]
         driver = self.source_path(config["mongo_driver"])
         script = HERE / "test-environment-probe.js"
-        output = call(["docker", "run", "--rm", "-i", "--platform", config["platform"], "--env", "NODE_PATH=/driver", "--add-host", "host.docker.internal:host-gateway", "--mount", "type=bind,src=%s,dst=/bundle,readonly" % bundle, "--mount", "type=bind,src=%s,dst=/driver,readonly" % driver, "--mount", "type=bind,src=%s,dst=/probe.js,readonly" % script, "--entrypoint", "/bundle/" + config["node_binary"], config["image"], "/probe.js"], input_text=json.dumps({"uri": uri, "heartbeat": config["heartbeat"], "nodes": nodes, "external_tm_url": config.get("external_tm_url"), "fe_heartbeat": config.get("fe_heartbeat")}), timeout=90, failure_messages={
+        output = call(["docker", "run", "--rm", "-i", "--platform", config["platform"], "--env", "NODE_PATH=/driver", "--add-host", "host.docker.internal:host-gateway", "--mount", "type=bind,src=%s,dst=/bundle,readonly" % bundle, "--mount", "type=bind,src=%s,dst=/driver,readonly" % driver, "--mount", "type=bind,src=%s,dst=/probe.js,readonly" % script, "--entrypoint", "/bundle/" + config["node_binary"], config["image"], "/probe.js"], input_text=json.dumps({"uri": uri, "heartbeat": config["heartbeat"], "nodes": self.monitoring_nodes(config, nodes), "external_tm_url": config.get("external_tm_url"), "fe_heartbeat": config.get("fe_heartbeat")}), timeout=90, failure_messages={
             "mongo_connect": "MongoDB 连接失败；核验容器网络与连接配置",
             "mongo_auth": "MongoDB 认证失败；核验秘密文件与认证库",
             "mongo_topology": "MongoDB 拓扑或副本成员不可达",

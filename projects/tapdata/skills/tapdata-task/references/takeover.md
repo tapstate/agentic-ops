@@ -1,5 +1,7 @@
 ## 接管与恢复
 
+研发只给 Jira 卡号且未指定工位时，可查绑定产品根的 `agenticops station list --json`，优先找该卡的原 run；新卡自行选择同项目可接管的工位。只有需要比较存储时才查询 `station status --disk-usage --json`。在选定工位用其绑定的安装与有效执行身份接续；当前会话无法访问该目录时返回具体启动位置。并发占用后重新查询，已有任务、在途操作和异主 Jira 标记沿原接管与交接合同处理。旧版本缺少该查询时，分别核验工位基本信息和当前操作。
+
 首次需要 Jira 时按工位入口检查 Atlassian MCP，未安装／未启用／未登录就提示对应入口；按[Jira 原生工具选择与认证](../../../../../docs/usage/quality-checkpoints.md#jira-原生工具选择与认证)优先 MCP，已确认的能力缺口直接使用 REST，不反复触发已知失败或安装不同名称的插件。字段省略按[四项接管标记](../../../../../docs/usage/quality-checkpoints.md#四项接管标记)有限补查，浏览器由用户选择。正常流程只读取当前动作章节及返回的 next_step/required_input；已有输出可接续就不重复 status，不默认 context --full 或阅读 Workflow 实现。
 
 新接管预检通过后，TapData 项目入口会尝试更新已安装的 DBForge CLI；首次实际使用由共享 [ao-dbforge](../../../../../skills/shared/ao-dbforge/SKILL.md) 安装和配置。未安装、更新失败或 token 尚未填写不阻塞无依赖的接管工作；读取本次返回结果，不重复更新。原 run、同一在途操作恢复和分支更正不触发这项工具更新。

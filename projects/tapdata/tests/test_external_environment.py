@@ -91,6 +91,29 @@ class ExternalEnvironmentTests(unittest.TestCase):
         self.assertTrue((self.station / "runtime/tapdata-test-env-diagnostics").is_dir())
         self.assertFalse(self.env.root.exists())
 
+    def test_local_fe_reads_persisted_engine_identity(self):
+        nodes = [{"name": "a", "uuid": "launcher-a", "components": ["TM", "FE"]},
+                 {"name": "b", "uuid": "launcher-b", "components": ["TM"]}]
+        config = {"fe_heartbeat": {"collection": "Workers"}}
+        path = self.env.root / "nodes/a/work/agent.yml"
+        with self.assertRaisesRegex(mod.EnvironmentError, "尚无法核验"):
+            self.env.monitoring_nodes(config, nodes)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        engine = "bbddd76c-6c02-4cac-ab05-b64c5d52a274"
+        for template in ("{agentId: %s}\n", "agentId: %s\n"):
+            path.write_text(template % engine)
+            self.assertEqual(self.env.monitoring_nodes(config, nodes), [dict(nodes[0], engine_id=engine), nodes[1]])
+        second = self.env.root / "nodes/b/work/agent.yml"
+        second.parent.mkdir(parents=True)
+        second.write_bytes(path.read_bytes())
+        with self.assertRaisesRegex(mod.EnvironmentError, "重复"):
+            self.env.monitoring_nodes(config, [nodes[0], dict(nodes[1], components=["FE"])])
+        path.write_text("agentId: invalid")
+        with self.assertRaisesRegex(mod.EnvironmentError, "格式"):
+            self.env.monitoring_nodes(config, nodes)
+        self.assertEqual(nodes, self.env.monitoring_nodes({}, nodes))
+        self.assertEqual(nodes, self.env.monitoring_nodes(dict(config, external_tm_url="http://tm"), nodes))
+
     def test_failure_before_replacement_and_no_reuse_flag(self):
         self.external()
         with self.assertRaisesRegex(mod.EnvironmentError, "reuse-mongo"):
@@ -144,7 +167,7 @@ console.log(JSON.stringify(writes));
             self.assertIn('backendUrl: "http://192.0.2.10:3030/api/"', file["text"])
             self.assertEqual(file["mode"], 0o600)
 
-    def probe(self, failure=""):
+    def probe(self, failure="", local=False):
         script = ROOT / "projects/tapdata/scripts/test-environment-probe.js"
         harness = r"""
 const fs=require('fs'),vm=require('vm'),events=require('events');
@@ -182,10 +205,23 @@ input.emit('data',JSON.stringify({
 }));input.emit('end');
 setTimeout(()=>console.log(JSON.stringify({output,code:proc.exitCode,queries,waits,projectionChecks})),40);
 """
+        if local:
+            harness = harness.replace("external_tm_url:'http://tm:3030',", "").replace("name:'node1'", "components:['TM','FE'],engine_id:'engine-one',name:'node1'").replace("name:'node2'", "components:['TM'],name:'node2'")
         # mock 记录的时间也使用同一时钟域。
         harness = harness.replace("Date.now()-1000+(waits?500:0)", "1900000000000+(waits?21000:0)")
         result = subprocess.run(["node", "-e", harness, failure, str(script)], capture_output=True, text=True, check=True)
         return json.loads(result.stdout)
+
+    def test_local_mixed_nodes_require_live_engine_only_on_fe_node(self):
+        for failure, expected in (("", True), ("stopping", False), ("missing", False)):
+            with self.subTest(failure=failure):
+                result = self.probe(failure, local=True)
+                report = json.loads(result["output"])
+                self.assertEqual(expected, report["engine_online_verified"])
+                self.assertEqual(expected, report["verified"])
+                self.assertNotIn("engine", report["nodes"][1])
+                self.assertIn(["Workers", {"process_id": "engine-one", "worker_type": "connector"}], result["queries"])
+                self.assertIn(["ClusterState", {"uuid": "one"}], result["queries"])
 
     def test_distinct_nodes_and_layers_require_advancing_samples(self):
         value = self.probe()
