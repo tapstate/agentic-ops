@@ -205,6 +205,25 @@ class SourceTests(SourceFixture, unittest.TestCase):
         self.assertEqual(self.git(self.repo, "show", self.sha + ":file.txt"), "base")
         self.git(self.repo, "fsck", "--full")
 
+    def test_clone_fallback_does_not_depend_on_cache_and_keeps_loose_objects(self):
+        self.git(self.remote, "gc")
+        # A new tip after repack leaves a mix of packed and loose objects.
+        self.git(self.seed, "commit", "--allow-empty", "-m", "after pack")
+        self.git(self.seed, "push", str(self.remote), "develop")
+        head = self.git(self.remote, "rev-parse", "develop")
+        for method in ("native", "fallback"):
+            target = self.root / method
+            platform = sys.platform if method == "native" else "linux"
+            with mock.patch.object(source.sys, "platform", platform):
+                selected = source.clone_independent(self.remote, target)
+            if method == "fallback":
+                self.assertEqual("independent_clone", selected)
+            self.assertFalse((target / ".git/objects/info/alternates").exists())
+        shutil.rmtree(self.remote)
+        for method in ("native", "fallback"):
+            self.git(self.root / method, "fsck", "--full")
+            self.assertEqual(head, self.git(self.root / method, "rev-parse", "origin/develop"))
+
     def test_incremental_remote_update_and_old_pending_fetch(self):
         self.prepare()
         self.git(self.seed, "commit", "--allow-empty", "-m", "next")

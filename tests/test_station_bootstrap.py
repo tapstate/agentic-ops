@@ -168,6 +168,32 @@ class StationBootstrapTests(unittest.TestCase):
         self.assertEqual('tapdata', info['project'])
         self.assertTrue(info['registered'])
         self.assertIsNone(info['task'])
+        self.assertTrue(info['available_for_takeover'])
+        human = subprocess.run([*command[:-1], '--disk-usage'], cwd=self.station,
+                               capture_output=True, text=True, check=True)
+        self.assertIn('无（空闲）', human.stdout)
+        self.assertIn('状态代际', human.stdout)
+        self.assertIn('shared_source_pool', human.stdout)
+        listing = subprocess.run([str(self.station / 'agenticops'), 'station', 'list', '--json'],
+                                 cwd=self.station, capture_output=True, text=True, check=True)
+        self.assertIn(info, json.loads(listing.stdout))
+        from workflow import execution
+        with mock.patch.dict(os.environ, {execution.SESSION_ENV: 'b' * 32}):
+            with task_store.task_state_lock(self.station, ownership=False):
+                pass
+            self.assertTrue(query()['available_for_takeover'])
+            with mock.patch.dict(os.environ, {execution.SESSION_ENV: 'c' * 32}):
+                claimed = query()
+                self.assertTrue(claimed['claimed_by_other_session'])
+                self.assertFalse(claimed['available_for_takeover'])
+            with task_store.task_state_lock(self.station, ownership=False, refresh_activity=False):
+                execution.release(self.station, 'b' * 32)
+        operation = station_operation.begin(self.station, 'takeover', 'op-select-station', 0, {'issue_key': 'TAP-123'})
+        busy = query()
+        self.assertFalse(busy['available_for_takeover'])
+        self.assertEqual(operation['operation_id'], busy['pending_operation']['operation_id'])
+        station_operation.finish(self.station, operation)
+        self.assertTrue(query()['available_for_takeover'])
         task_store.compare_and_set(self.station, 0, {'issue_key': 'TAP-123', 'run_id': 'run-test',
             'task_class': 'technical_task', 'stage': 'waiting_takeover', 'outcome': 'in_progress',
             'facts': {'private': 'private-fact-marker'}, 'history': [], 'pending': None,

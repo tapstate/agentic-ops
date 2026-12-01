@@ -1,7 +1,12 @@
 """工位固定独立仓库的准备与只读核验，不使用 linked worktree 或共享对象。"""
 from __future__ import annotations
 
+import ctypes
+import errno
 import os
+import re
+import shutil
+import stat
 from pathlib import Path
 import signal
 import subprocess
@@ -165,6 +170,59 @@ def check_station_layout(station, catalog, selected, preserved=None, rules=None)
     return retained
 
 
+def clone_independent(cache, staged):
+    """持池锁调用；只把 Git 对象带入新仓，不复制池的配置、钩子或引用。"""
+    base_args = ("clone", "--no-local", "--no-checkout")
+    objects = cache / "objects"
+    pack = objects / "pack"
+    pack_files = sorted(pack.glob("pack-*.pack"))
+    if sys.platform == "darwin" and pack_files and cache.stat().st_dev == staged.parent.stat().st_dev:
+        # 在临时对象目录探测卷能力；clonefile 建立独立 inode，随后删除池不会影响工位。
+        with tempfile.TemporaryDirectory(dir=staged.parent, prefix=".objects-") as temporary:
+            seed = Path(temporary)
+            (seed / "pack").mkdir()
+            clonefile = ctypes.CDLL(None, use_errno=True).clonefile
+            for source in pack_files:
+                if not re.fullmatch(r"pack-(?:[a-f0-9]{40}|[a-f0-9]{64})[.]pack", source.name):
+                    raise ValueError("源码池 pack 文件名无效")
+                if pack.is_symlink() or any(not stat.S_ISREG(f.lstat().st_mode)
+                                            for f in (source, source.with_suffix(".idx"))):
+                    raise ValueError("源码池 pack 或索引不是独立普通文件")
+                if clonefile(os.fsencode(source), os.fsencode(seed / "pack" / source.name), 0):
+                    error = ctypes.get_errno()
+                    if error in (errno.ENOTSUP, errno.EXDEV, errno.ENOSYS):
+                        break
+                    raise OSError(error, os.strerror(error))
+                shutil.copyfile(source.with_suffix(".idx"), seed / "pack" / source.with_suffix(".idx").name)
+            else:
+                for directory in objects.iterdir():
+                    if not re.fullmatch("[a-f0-9]{2}", directory.name):
+                        continue
+                    if directory.is_symlink() or not directory.is_dir():
+                        raise ValueError("源码池松散对象目录无效")
+                    dest = seed / directory.name
+                    dest.mkdir()
+                    for obj in directory.iterdir():
+                        if not re.fullmatch(r"(?:[a-f0-9]{38}|[a-f0-9]{62})", obj.name):
+                            continue
+                        if not stat.S_ISREG(obj.lstat().st_mode):
+                            raise ValueError("源码池松散对象不是普通文件")
+                        shutil.copyfile(obj, dest / obj.name)
+                # Git 原生 clone 负责 ref/HEAD/对象格式。外部引用只存在于未发布的临时仓。
+                git(staged.parent, *base_args, "--reference", str(cache), "--", str(cache), str(staged))
+                target = staged / ".git/objects"
+                for directory in seed.iterdir():
+                    destination = target / directory.name
+                    destination.mkdir(exist_ok=True)
+                    for obj in directory.iterdir():
+                        obj.rename(destination / obj.name)
+                (target / "info/alternates").unlink()
+                git(staged, "fsck", "--connectivity-only", "--no-dangling")
+                return "copy_on_write"
+    git(staged.parent, *base_args, "--", str(cache), str(staged))
+    return "independent_clone"
+
+
 def prepare_repositories(station, catalog, selected, operation):
     """先登记 clone/fetch 意图；失败保留现场，只按同一操作恢复。"""
     observations = {}
@@ -190,7 +248,7 @@ def prepare_repositories(station, catalog, selected, operation):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     with tempfile.TemporaryDirectory(prefix=".prepare-", dir=path.parent) as temporary:
                         staged = Path(temporary) / "repository"
-                        git(path.parent, "clone", "--no-local", "--no-checkout", "--", str(cache), str(staged))
+                        clone_independent(cache, staged)
                         git(staged, "remote", "set-url", "origin", origin)
                         identity(staged, origin)
                         staged.rename(path)
