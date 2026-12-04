@@ -90,6 +90,7 @@
     "unit": {
       "origins": [
         "local_maven",
+        "local_node",
         "ci"
       ],
       "guidance": "Unit 用例由用户与 Agent 在代码工程实现或复用；核对单元测试及 CI 集成测试的实际报告，并把最终验收绑定到完整提交 SHA。",

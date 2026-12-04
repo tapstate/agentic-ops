@@ -583,7 +583,7 @@ TapData 代码变更以 CI 集成测试为主要验证路径，按适用 Wiki �
 | 验证方式 | 执行来源 | 关联方式 |
 |---|---|---|
 | `taptest` | `taptest` | 保留关联 Test 和 Jira 状态核验；用例是否在当前会话开发由用户决定，仅选择当前会话开发或执行时读取 TapTest 指引并按 Wiki 规范处理。本地执行证据关联具体 Xray Test Execution、报告、版本与单用例结果，不替代项目 Jira 状态接纳 |
-| `unit` | `local_maven` 或 `ci` | 对应 Jira Test Type `Unit`；已有覆盖则复用，新覆盖由用户与 Agent 在所属产品模块工程实现；核对实际 class/method、报告、产品提交、测试版本、CI run/attempt |
+| `unit` | `local_maven`、`local_node` 或 `ci` | 对应 Jira Test Type `Unit`；已有覆盖则复用，新覆盖在所属产品模块工程实现。核对具体用例、报告、产品提交和测试版本。`local_node` 记录实际 `node --test` 命令、Node 版本，并绑定完整提交 SHA；CI 记录 run/attempt |
 | `manual` | `manual` | 用户选定的真实手工用例、执行人、环境、步骤预期及观察结果，关联可回查附件／评论 |
 | `other` | `external` | 用户批准的其它方式；用例中明确方法细节，并导入其执行证据 |
 
