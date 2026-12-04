@@ -1380,6 +1380,25 @@ class QualityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "完整提交 SHA"):
             self.decide()
 
+    def test_tapdata_node_unit_evidence_passes_q3_and_q4_at_exact_commit(self):
+        self.plan(method="unit")
+        self.select()
+        self.checkpoint("q2-plan")
+        with self.assertRaisesRegex(ValueError, "完整提交 SHA"):
+            self.execute(origin="local_node", target_revision="a" * 40 + ":worktree:" + "b" * 64)
+
+        self.execute(origin="local_node", environment="Node v20; node --test unit.test.mjs")
+        self.automatic_checkpoint()
+        self.decide()
+        self.checkpoint("q4-acceptance")
+
+        view = self.view()
+        evidence = view["items"]["case-a"]["executions"][0]
+        self.assertEqual("local_node", evidence["origin"])
+        self.assertEqual(view["items"]["case-a"]["plan"]["case_version"], evidence["case_version"])
+        self.assertTrue(view["checkpoints"]["q3-draft"]["reviewed"])
+        self.assertTrue(view["checkpoints"]["q4-acceptance"]["reviewed"])
+
     def test_project_can_select_non_maven_worktree_evidence(self):
         path = self.product / "projects/tapdata/quality.json"
         rules = json.loads(path.read_text())
