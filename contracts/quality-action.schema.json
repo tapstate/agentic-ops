@@ -227,6 +227,11 @@
           "minLength": 1,
           "pattern": "\\S"
         },
+        "executed_at": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
         "raw_result": {
           "enum": [
             "PASS",

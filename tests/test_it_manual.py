@@ -3,11 +3,13 @@ import copy
 import json
 import sys
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from workflow import it_manual, quality, quality_contract, test_coverage, verification
+from workflow import it_manual, pr_ready, quality, quality_contract, test_coverage, verification
 import test_quality as fixtures
 from test_quality import proof
 
@@ -54,6 +56,7 @@ class ManualClosureTests(unittest.TestCase):
         self.local = copy.deepcopy(self.material)
         self.local.update(kind='local',it_followups=[self.follow])
         self.local['results']=[{'scope':self.row['scope'],'result':'PASS','tests':1,'failures':0,'errors':0,'skipped':0,'report_ref':'fixture:local'}]
+        self.linked_tests = [dict(self.follow['tests'][0], method='manual')]
         self.refresh()
 
     def apply(self, action, payload):
@@ -64,10 +67,16 @@ class ManualClosureTests(unittest.TestCase):
     def refresh(self):
         self.apply('verification',self.local)
         self.apply('verification',self.material)
-        self.packet['pull_requests'][0]['body']=test_coverage.summary([self.row],self.material,self.version,self.model,self.policy)
+        self.packet['pull_requests'][0]['body'] = test_coverage.summary(
+            [self.row], self.material, self.version, self.model, self.policy, ctx=self.ctx, rules=self.rules,
+            current_tests={test['key']: test for test in self.linked_tests})
+
+    def publication(self):
+        return test_coverage.publication_problems(self.task, self.packet, self.model, self.ctx, self.rules, self.version,
+                                                  linked_tests=self.linked_tests)
 
     def problems(self):
-        return test_coverage.publication_problems(self.task,self.packet,self.model,self.ctx,self.rules,self.version)[0]
+        return self.publication()[0]
 
     def test_complete_l3_manual_path_reuses_execution_and_jira_and_preserves_automation_gap(self):
         self.assertEqual([],it_manual.closure_problems(self.model,self.ctx,self.rules))
@@ -78,6 +87,136 @@ class ManualClosureTests(unittest.TestCase):
         self.assertEqual('NOT_RUN',self.result['result'])
         self.packet['issues']='old GitHub field is no longer required'
         self.assertEqual([],self.problems())
+
+    def test_pr_summary_requires_current_manual_execution_after_withdrawal(self):
+        boundary = proof()['at']
+        self.ctx.update(withdrawn_repositories=['tapdata/tapdata-manager'],
+                        execution_scope_revisions={'manual-one': 'after-withdrawal'},
+                        execution_scope_boundaries={'manual-one': boundary},
+                        replan_items={'manual-one': 'after-withdrawal'})
+        self.refresh()
+        problems, summaries = self.publication()
+        self.assertTrue(any('手动验证尚无当前有效通过确认' in reason for reason in problems), problems)
+        self.assertIn('结果 待核验', summaries[self.repo])
+        self.assertNotIn('fixture:manual-evidence', summaries[self.repo])
+
+        item = self.model['items']['manual-one']
+        self.apply('select', {'item_id': 'manual-one', 'digest': quality.plan_digest(item, self.rules, self.ctx), 'proof': proof()})
+        stamp = proof()['at']
+        executed = dict(item['executions'][0], id='after-withdrawal', source_ref='fixture:current-manual',
+                        executed_at=stamp, observed_at=stamp)
+        self.apply('execute', {'item_id': 'manual-one', 'execution': executed})
+        self.apply('decide', {'item_id': 'manual-one', 'digest': quality.item_digest(item, self.rules, self.ctx),
+                              'decision': {'outcome': 'accept', 'evidence_id': 'after-withdrawal',
+                                           'reason': '确认新范围报告', 'proof': proof()}})
+        _, summaries = self.publication()
+        self.assertIn('结果 PASS', summaries[self.repo])
+        self.assertIn('fixture:current-manual', summaries[self.repo])
+
+    def test_pr_summary_withholds_old_report_when_jira_manual_version_changes(self):
+        test = self.follow['tests'][0]
+        test['case_version'] = 'jira-v2'
+        self.refresh()
+        problems, summaries = self.publication()
+        self.assertTrue(any('缺少有效 Manual 用例版本' in reason for reason in problems), problems)
+        self.assertIn('结果 待核验', summaries[self.repo])
+        self.assertNotIn('fixture:manual-evidence', summaries[self.repo])
+
+    def test_pr_ready_uses_live_jira_version_for_manual_summary(self):
+        from bootstrap import product_version
+        from workflow import external_sync, project_rules, repair_delivery
+
+        task = dict(self.task, issue_key='TAP-123', run_id=self.ctx['run_id'], stage='ci_validation')
+        snapshot = {'source_ref': 'fixture:live-jira', 'issue': {'key': task['issue_key'], 'fields': {'issuelinks': [{
+            'type': {'outward': 'is tested by'}, 'outwardIssue': {'key': 'TAP-456', 'fields': {'issuetype': {'name': 'Test'}}},
+        }]}}, 'linked_test_details': [copy.deepcopy(self.follow['tests'][0])]}
+        item = self.model['items']['manual-one']
+        report = {'items': {'manual-one': quality.item_view(item, self.rules, self.ctx)}}
+        check_quality = pr_ready.quality_problems
+        with ExitStack() as stack:
+            for owner, name, value in (
+                (pr_ready.task_store, 'read_task', task), (pr_ready, 'submission_input', self.packet),
+                (quality, 'load', {}), (quality, 'context', self.ctx), (quality, 'config', self.rules),
+                (quality, 'replay', self.model), (quality, 'report', report),
+                (pr_ready, 'quality_problems', []), (pr_ready, 'ci_problems', []),
+                (pr_ready.jira_status, 'load_state', {'attempts': {}}),
+                (pr_ready.jira_status, 'config', {'attempts': {}}),
+                (product_version, 'describe', self.version), (project_rules, 'product_root_from_station', ROOT),
+                (external_sync, 'warnings', []), (repair_delivery, 'impact_problems', []),
+            ):
+                stack.enter_context(mock.patch.object(owner, name, return_value=value))
+            accepted = pr_ready.check_snapshot(ROOT, task['issue_key'], snapshot)
+            self.assertTrue(accepted['checks']['linked_test_tasks']['passed'])
+            self.assertIn('fixture:manual-evidence', accepted['required_pr_summaries'][self.repo])
+            old = snapshot['linked_test_details'][0]
+            changed = dict(old, case_version='jira-v2')
+            links = snapshot['issue']['fields']['issuelinks']
+            unrelated = copy.deepcopy(links[0])
+            unrelated['outwardIssue']['key'] = 'TAP-999'
+            links.append(unrelated)
+            partial = pr_ready.check_snapshot(ROOT, task['issue_key'], snapshot)
+            self.assertFalse(partial['preflight_ready'])
+            self.assertTrue(any('TAP-999' in problem for problem in partial['checks']['linked_test_tasks']['problems']))
+            self.assertIn('fixture:manual-evidence', partial['required_pr_summaries'][self.repo])
+            taptest_link = copy.deepcopy(unrelated)
+            taptest_link['outwardIssue']['key'] = 'TAP-888'
+            links.append(taptest_link)
+            snapshot.update(run_id=task['run_id'], observed_at=proof()['at'], linked_test_details=[
+                old, dict(old, key='TAP-888', test_type='TapTest', status={'name': 'Tests Passed'}, updated=proof()['at'])])
+            with mock.patch.object(pr_ready, 'quality_problems', side_effect=check_quality):
+                partial = pr_ready.check_snapshot(ROOT, task['issue_key'], snapshot)
+            self.assertFalse(partial['checks']['task_checks']['passed'])
+            self.assertFalse(partial['preflight_ready'])
+            self.assertIn('fixture:manual-evidence', partial['required_pr_summaries'][self.repo])
+            snapshot['linked_test_details'] = [old]
+            links.pop()
+            links.pop()
+            conflicting = copy.deepcopy(links[0])
+            conflicting['outwardIssue']['fields']['issuetype']['name'] = 'Task'
+            links.append(conflicting)
+            mismatched_link = pr_ready.check_snapshot(ROOT, task['issue_key'], snapshot)
+            self.assertFalse(mismatched_link['preflight_ready'])
+            self.assertNotIn('fixture:manual-evidence', mismatched_link['required_pr_summaries'][self.repo])
+            links.pop()
+            for details in ([changed], [old, changed], [dict(old, case_version=''), old], []):
+                with self.subTest(details=details):
+                    snapshot['linked_test_details'] = details
+                    stale = pr_ready.check_snapshot(ROOT, task['issue_key'], snapshot)
+                    self.assertFalse(stale['checks']['linked_test_tasks']['passed'])
+                    self.assertIn('结果 待核验', stale['required_pr_summaries'][self.repo])
+                    self.assertNotIn('fixture:manual-evidence', stale['required_pr_summaries'][self.repo])
+
+            confirmed_other_item = copy.deepcopy(report['items']['manual-one'])
+            confirmed_other_item['plan']['case_version'] = 'jira-v2'
+            report['items']['manual-v2-alias'] = confirmed_other_item
+            snapshot['linked_test_details'] = [changed]
+            with_other_item = pr_ready.check_snapshot(ROOT, task['issue_key'], snapshot)
+            self.packet['pull_requests'][0]['body'] = with_other_item['required_pr_summaries'][self.repo]
+            still_stale = pr_ready.check_snapshot(ROOT, task['issue_key'], snapshot)
+            self.assertTrue(still_stale['checks']['linked_test_tasks']['passed'])
+            self.assertFalse(still_stale['checks']['pr_publication']['passed'])
+
+            self.rules['pr_ready']['require_linked_test_tasks'] = False
+            snapshot['issue']['fields']['issuelinks'] = []
+            snapshot['linked_test_details'] = []
+            missing = pr_ready.check_snapshot(ROOT, task['issue_key'], snapshot)
+            self.packet['pull_requests'][0]['body'] = missing['required_pr_summaries'][self.repo]
+            still_missing = pr_ready.check_snapshot(ROOT, task['issue_key'], snapshot)
+            self.assertTrue(still_missing['checks']['linked_test_tasks']['passed'])
+            self.assertFalse(still_missing['checks']['pr_publication']['passed'])
+
+    def test_pr_summary_does_not_publish_old_pass_after_accepting_current_failure_risk(self):
+        item = self.model['items']['manual-one']
+        execution = dict(item['executions'][0], id='current-fail', raw_result='FAIL', failure_kind='assertion',
+                         source_ref='fixture:current-fail')
+        self.apply('execute', {'item_id': 'manual-one', 'execution': execution})
+        self.apply('decide', {'item_id': 'manual-one', 'digest': quality.item_digest(item, self.rules, self.ctx),
+                              'decision': {'outcome': 'accept_risk', 'evidence_id': 'run-one', 'reason': '保留风险',
+                                           'owner': 'tester', 'follow_up': '调查失败后重测', 'proof': proof()}})
+        _, summaries = self.publication()
+        self.assertIn('结果 FAIL', summaries[self.repo])
+        self.assertIn('fixture:current-fail', summaries[self.repo])
+        self.assertNotIn('fixture:manual-evidence', summaries[self.repo])
 
     def test_supported_and_unsupported_l1_l2(self):
         for level in ('L1','L2'):

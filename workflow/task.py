@@ -715,6 +715,9 @@ def cmd_next(args):
                       "publications": current.get("publications", {}),
                       **external_sync.safe_actions(args.dir, task, current),
                       "continuity": "在现有授权内连续完成可执行步骤；只为缺少事实、必要人工决定、权限不足或外部写结果不明暂停。"}
+    withdrawn = task_store.withdrawn_repositories(task)
+    if withdrawn:
+        payload["withdrawn_repositories"] = {name: row["decision_ref"] for name, row in withdrawn.items()}
     strategy = _strategy_payload(args.dir, task)
     handoff = delivery_handoff(task, blockers)
     if repair_delivery.enabled(task):
@@ -838,13 +841,15 @@ def cmd_replan(args):
             result = station_replan.prepare(args.dir, args.issue_key, args.expected_run_id,
                                             json.loads(Path(args.input).read_text(encoding="utf-8")))
     elif args.replan_action == "apply":
+        readback = (json.loads(Path(args.withdrawal_readback).read_text(encoding="utf-8"))
+                    if args.withdrawal_readback else None)
         result = station_replan.apply(args.dir, args.issue_key, args.expected_run_id,
                                       args.expected_revision, args.operation_id,
-                                      json.loads(Path(args.input).read_text(encoding="utf-8")), args.decision_ref)
+                                      json.loads(Path(args.input).read_text(encoding="utf-8")), args.decision_ref, readback)
     else:
         result = station_replan.abort(args.dir, args.issue_key, args.expected_run_id, args.operation_id, args.decision_ref)
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    return 2 if args.replan_action == "apply" and result["status"] != "done" else 0
 
 
 def main():
@@ -883,6 +888,7 @@ def main():
             child.add_argument("--decision-ref", required=True)
         if action == "apply":
             child.add_argument("--expected-revision", type=int, required=True)
+            child.add_argument("--withdrawal-readback", help="工位准备完成后、提交撤回前采集的原生 GitHub 回读 JSON")
         child.set_defaults(func=cmd_replan)
 
     p = sub.add_parser("takeover")

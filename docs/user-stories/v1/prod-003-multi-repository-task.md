@@ -22,6 +22,7 @@
 - 缺陷接管成功后同步尝试一次 `In Progress`，Q4 验收完成后同步尝试一次 `Tests Passed`；已达目标直接记录，其它状态、必填字段不足或外部失败均记录并跳过，不阻断本地主流程，也不自动执行 `Pull Request Submitted`。
 - PR 提审预检核对 Jira 关联 Test 接纳、当前完整 Head 的 Checks 及 Q1-Q4；有效具体 Checks 提审例外保留原始结果，未执行不冒充 PASS。预检通过后原生推进 GitHub Ready for review，全部目标 PR 身份、Head、OPEN 和非 Draft 回读确认后才报告 PR Ready；多仓部分成功与未知写入恢复使用[质量检查与证据](../../usage/quality-checkpoints.md#pr-ready-核对)。
 - 已交付仓可在同一 run 补修。独立工位复现 A1 合并、B 发现问题、A2 补修及组合验收，核对历史合并、待补修缺项、新候选证据和最终完成。再用旧版本实际产生的处理中数据验证升级后直接接续、基于原 PR 回读受控补全及中断保全，参见[工位交付合同](../../architecture/single-task-station.md#6-完成事实与交付核验)。
+- 已选可选仓可在同一 run 受控撤回。隔离工位核对冻结基线、开放 PR 交接及历史 CI，确认被撤回仓退出当前验收、交付与续办，同时保留源码保护。覆盖缺少交接、远端事实漂移、在途恢复和跨仓材料失效。原 TAP-13391 工位效果另以真实复测确认，参见[同周期方案修订](../../architecture/single-task-station.md#同周期方案修订)。
 
 ### 保护行为
 

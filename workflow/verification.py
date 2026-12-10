@@ -284,7 +284,7 @@ def record(model, p, ctx, rules=None):
     model.setdefault("verification", {}).setdefault(p["repository"], {})[p["kind"]] = value
 
 
-def material_problems(entry, repo, kind, ctx, rules=None, *, check_artifacts=True):
+def material_problems(entry, repo, kind, ctx, rules=None, *, check_artifacts=True, check_dispositions=True):
     """核对一份已有材料，供阶段检查与人读建议共用；不要求其它仓的未来材料。"""
     result = []
     revisions, scope = binding(entry["data"], ctx)
@@ -312,6 +312,8 @@ def material_problems(entry, repo, kind, ctx, rules=None, *, check_artifacts=Tru
                 valid = False
             if not valid:
                 result.append("%s 的依赖 Jar 已变化或缺失，需重验" % repo)
+    if not check_dispositions:
+        return result
     for item in p.get("results", []):
         if item["result"] != "PASS" and not item.get("decision"):
             policy = it_manual.config(rules)

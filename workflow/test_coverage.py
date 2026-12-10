@@ -182,7 +182,7 @@ def case_details(row, coverage):
     return ' / '.join(parts)
 
 
-def legacy_summary(plan, material, version, model=None, policy=None):
+def legacy_summary(plan, material, version, model=None, policy=None, *, ctx=None, rules=None, current_tests=None):
     rows = {(r['scope'], r.get('level')): r for r in material.get('results', [])}
     lines = ['### 测试覆盖与编写情况', '', 'AgenticOps 版本 ' + text(version), '',
              '验证代码：' + text(material['head_revision']), '',
@@ -213,14 +213,14 @@ def legacy_summary(plan, material, version, model=None, policy=None):
             cells[0] += '；框架' + ('支持' if row.get('framework_supported') else '不支持')
             cells[0] += '；依据：' + text(row.get('framework_ref', '待核验'))
             if it_manual.required(row, policy):
-                cells[-1] = it_manual.summary(row, model or {}, policy)
+                cells[-1] = it_manual.summary(row, model or {}, policy, ctx=ctx, rules=rules, current_tests=current_tests or {})
             elif row.get('level') != 'N/A' and result.get('result') != 'PASS':
                 cells[-1] += '；测试闭环未完成（' + ('研发已明确处置' if result.get('decision') else '待研发处置') + '）'
         lines.append('| ' + ' | '.join(cells) + ' |')
     return '\n'.join(lines)
 
 
-def summary(plan, material, version, model=None, policy=None):
+def summary(plan, material, version, model=None, policy=None, *, ctx=None, rules=None, current_tests=None):
     """只投影用例变化、场景映射和缺口；正常 CI 流水留在 Checks/报告。"""
     from workflow import it_manual
     rows = {(r['scope'], r.get('level')): r for r in material.get('results', [])}
@@ -232,7 +232,7 @@ def summary(plan, material, version, model=None, policy=None):
         coverage = result.get('case_coverage') or {}
         if policy and it_manual.required(row, policy):
             cells = [row['scope'] + ' / ' + row['level'], '手动替代；自动化待补',
-                     it_manual.summary(row, model or {}, policy)]
+                     it_manual.summary(row, model or {}, policy, ctx=ctx, rules=rules, current_tests=current_tests or {})]
             # 手动执行不是 CI 流水，保留用例、版本、真实结果和跟进。
             lines.append('| ' + text(cells[0]) + ' | ' + text(cells[1]) + ' | ' + cells[2] + ' |')
             continue
@@ -290,7 +290,7 @@ def observation(row):
         return False
 
 
-def publication_problems(task, packet, model, ctx, rules, version):
+def publication_problems(task, packet, model, ctx, rules, version, *, linked_tests=()):
     contract = rules.get('verification_plan') or {}
     config = contract.get('case_coverage')
     if not config:
@@ -298,8 +298,9 @@ def publication_problems(task, packet, model, ctx, rules, version):
     errors, summaries = [], {}
     from workflow import it_manual
     policy = it_manual.config(rules)
+    current_tests = {test['key'].upper(): test for test in linked_tests}
     if policy:
-        errors.extend(it_manual.closure_problems(model, ctx, rules))
+        errors.extend(it_manual.closure_problems(model, ctx, rules, current_tests=current_tests))
     plan_errors = verification.plan_problems(rules, ctx)
     if plan_errors:
         return plan_errors, summaries
@@ -312,16 +313,19 @@ def publication_problems(task, packet, model, ctx, rules, version):
         errors.append('Issue 回读缺少 URL 或重复；同一 Issue 只维护一个快照')
     for repo in task.get('repositories', []):
         name = repo['repository']
-        material = model.get('verification', {}).get(name, {}).get('ci', {}).get('data')
-        if not material:
+        entry = model.get('verification', {}).get(name, {}).get('ci')
+        if not entry:
             errors.append(name + ' 缺少当前 CI 测试总结材料')
             continue
+        material = entry['data']
         plan = [r for r in verification.plan_rows(rules, ctx) if r['repository'] == name]
-        coverage_errors = verification.coverage_problems(material, rules, ctx)
-        if coverage_errors:
-            errors.extend(coverage_errors)
+        material_errors = verification.material_problems(entry, name, 'ci', ctx, rules, check_dispositions=False)
+        if not material_errors and 'ci' not in contract['kinds']:
+            material_errors = verification.coverage_problems(material, rules, ctx)
+        if material_errors:
+            errors.extend(material_errors)
             continue
-        expected = summary(plan, material, version, model, policy)
+        expected = summary(plan, material, version, model, policy, ctx=ctx, rules=rules, current_tests=current_tests)
         summaries[name] = expected
         pr = observed.get(name, {})
         endpoint = repo.get('authorized_endpoint') or 'github.com/' + name
@@ -333,7 +337,8 @@ def publication_problems(task, packet, model, ctx, rules, version):
         content, _, footer = expected.rpartition('\n\n---\n\n')
         body = visible(pr.get('body'))
         current = content in body and footer in body and body.index(content) < body.index(footer)
-        if not current and legacy_summary(plan, material, version, model, policy) not in body:
+        if not current and legacy_summary(plan, material, version, model, policy, ctx=ctx, rules=rules,
+                                          current_tests=current_tests) not in body:
             errors.append(name + ' PR 正文缺少当前测试总结或实际 AgenticOps 版本标识')
         for row in plan:
             result = next((r for r in material['results'] if r['scope'] == row['scope'] and r.get('level') == row['level']), {})

@@ -26,7 +26,8 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from workflow import ci, project_rules, quality, task_store  # noqa: E402
+from workflow import ci, project_rules, quality, quality_write, task_store  # noqa: E402
+from workflow import verification as verification_materials  # noqa: E402
 
 
 def load_json(path):
@@ -72,7 +73,7 @@ def _admission_coverage(task, spec):
     return lines
 
 
-def build_summary(task, auth, events, ci_states, spec, verification=None, quality_report=None, sync_warnings=None):
+def build_summary(task, auth, events, ci_states, spec, verification=None, quality_report=None, sync_warnings=None, *, quality_rules=None):
     lines = []
     issue = (task or {}).get("issue_key", "（未初始化任务）")
     lines.append("### AI 执行证据总结：%s" % issue)
@@ -169,8 +170,14 @@ def build_summary(task, auth, events, ci_states, spec, verification=None, qualit
         lines.append("")
 
     if quality_report:
+        ctx = quality_report["context"]
         for repository, records in quality_report.get("verification", {}).items():
             for kind, entry in records.items():
+                problems = verification_materials.material_problems(
+                    entry, repository, kind, ctx, quality_rules, check_dispositions=False)
+                if problems:
+                    lines.append("*验证材料已失效 %s / %s*：%s" % (repository, kind, "；".join(problems)))
+                    continue
                 data = entry["data"]
                 lines.append("*验证材料 %s / %s*：代码 %s；来源 %s" %
                              (repository, kind, data["target_revision"], data["source_ref"]))
@@ -178,7 +185,7 @@ def build_summary(task, auth, events, ci_states, spec, verification=None, qualit
                     lines.append("- 范围 %s：%s；用例 %s，失败 %s，错误 %s，跳过 %s；报告 %s；缺口处置 %s" %
                                  (item["scope"], item["result"], item.get("tests", "未知"), item.get("failures", "未知"),
                                   item.get("errors", "未知"), item.get("skipped", "未知"), item["report_ref"], item.get("decision") or "无"))
-        for key, problem in quality_report["context"].get("failures", {}).items():
+        for key, problem in ctx.get("failures", {}).items():
             lines.append("*失败 %s*：%s；归因 %s；累计 %s/%s 轮；状态 %s；决定 %s" %
                          (key, problem["label"], problem["attribution"], problem["attempts"], problem["limit"],
                           problem["status"], problem["decisions"]))
@@ -192,7 +199,11 @@ def build_summary(task, auth, events, ci_states, spec, verification=None, qualit
             lines.append("  - 用例版本 %s；目标代码 %s；范围 %s；预期 %s（%s）；方案%s选择" % (
                 plan["case_version"], plan["target_revision"], plan["scope"], plan["criterion"],
                 plan["expected_result"], "已" if item["selected"] else "尚未有效"))
-            for execution in item["executions"]:
+            executions = quality_write.publication_executions(item, ctx)
+            historical_count = len(item["executions"]) - len(executions)
+            if historical_count:
+                lines.append("  - 有 %d 条历史执行不适用当前验证，原始记录保留在质量日志。" % historical_count)
+            for execution in executions:
                 lines.append("  - 执行 %s：原始 %s，来源 %s，版本 %s，证据 %s；环境 %s；观察 %s（%s）" % (
                     execution["id"], execution["raw_result"], execution["origin"],
                     execution["target_revision"], execution["source_ref"], execution["environment"],
@@ -257,7 +268,7 @@ def main():
         from workflow import external_sync
         summary = build_summary(task, auth, events, ci_states, spec,
                                 verification=args.verification, quality_report=quality_report,
-                                sync_warnings=external_sync.warnings(args.dir, task, quality_report))
+                                sync_warnings=external_sync.warnings(args.dir, task, quality_report), quality_rules=rules)
     except (ValueError, OSError, KeyError, TypeError) as error:
         print("拒绝生成证据：%s" % error, file=sys.stderr)
         return 4

@@ -105,7 +105,7 @@ Jira 已有经办人的接管准入与原生表单决策由[统一决策包](qua
 
 设计前已登记仓库的范围修订由[任务授权指引](task-authorization.md#设计前修订已登记范围)说明：仅调整范围和验证方式，保留分支与历史，撤销旧授权并重新核对质量证据；不支持后期交付回退。
 
-任务进入实现后修订方案或增加允许的仓库，使用[同周期返工](task-authorization.md#同周期方案返工)，保留原成果并撤销旧授权；不通过退出工位重建任务。
+任务进入实现后修订方案、增加或撤回允许的可选仓，使用[同周期返工](task-authorization.md#同周期方案返工)，保留原成果并撤销旧授权。
 
 TapData 代码变更按 Wiki 与源码判断 [IT（Integration Test，TapData 集成测试）](../glossary.md) 的覆盖。多级独立验收、逐用例复用/修改/新增、框架缺口的手动验证及 Jira 兼容跟进、PR 测试总结与 AgenticOps 版本标识统一由[共同验证材料](quality-checkpoints.md#共同验证材料)维护；项目分析、编写及重验见[构建、测试与本地运行](../../projects/tapdata/runbooks/build-test-and-local-run.md)。Jira 关联用例检查保留，TapTest 开发与执行仅在用户选择当前会话处理时进行，不另设测试台账。
 

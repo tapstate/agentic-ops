@@ -42,7 +42,11 @@ def linked_test_confirmation_problems(base, task, rules, tests):
 
 
 def quality_problems(base, task, rules, snapshot=None):
-    ctx = jira_tests.with_snapshot(quality.context(base, task), snapshot, rules)
+    ctx = quality.context(base, task)
+    try:
+        ctx = jira_tests.with_snapshot(ctx, snapshot, rules)
+    except ValueError as error:
+        return ["Jira 测试状态回读无法核验：" + str(error)]
     result = quality.report(quality.load(base, task), rules, ctx, base=base, task=task)
     accepted = set(rules["pr_ready"]["accepted_outcomes"])
     problems = []
@@ -85,6 +89,7 @@ def submission_input(base, task):
             or packet.get("issue_key") != task["issue_key"] or packet.get("run_id") != task["run_id"]):
         raise ValueError("提审证据任务、run 或版本不匹配")
     known = {r["repository"]: str(r.get("pull_request")) for r in task.get("repositories", [])}
+    withdrawn = task_store.withdrawn_repositories(task)
     for kind in ("checks_exceptions", "pull_requests"):
         rows = packet.get(kind, [])
         if not isinstance(rows, list):
@@ -96,6 +101,9 @@ def submission_input(base, task):
                 raise ValueError("提审证据必须是对象")
             repo = row.get("repository")
             pr = row.get("pr") if kind == "checks_exceptions" else row.get("number")
+            if isinstance(repo, str) and any(str(pr) == str(item["number"])
+                                             for item in withdrawn.get(repo, {}).get("pull_requests", [])):
+                continue
             binding = task.get("task_repositories", {}).get(repo, {}) if isinstance(repo, str) else {}
             if (isinstance(repo, str) and repo in known and str(pr) != known[repo]
                     and any(str(item.get("pr")) == str(pr) for item in binding.get("deliveries", []))):
@@ -200,9 +208,10 @@ def check_snapshot(base, issue_key, snapshot):
     if not rules or not isinstance(rules.get("pr_ready"), dict):
         raise ValueError("当前 Project 未配置 PR Ready 验收")
     packet = submission_input(base, task)
+    context = quality.context(base, task)
+    model = quality.replay(quality.load(base, task), context)
     delivery_task = task
     if rules.get("change_only_pr"):
-        context = quality.context(base, task)
         delivery_task = dict(task, repositories=[repo for repo in task.get("repositories", [])
             if not verification.unchanged_repository(context["repositories"][repo["repository"]])])
     bindings = task.get("task_repositories", {})
@@ -224,8 +233,7 @@ def check_snapshot(base, issue_key, snapshot):
         "pr_checks": ci_problems(base, delivery_task, packet),
         "task_checks": quality_problems(base, task, rules, snapshot)
         + repair_delivery.impact_problems(base, task, snapshot.get("issue", {})),
-        "verification": verification.problems(quality.replay(quality.load(base, task)), quality.context(base, task),
-                                               rules["pr_ready"].get("required_verification", []), rules),
+        "verification": verification.problems(model, context, rules["pr_ready"].get("required_verification", []), rules),
     }
     summaries = {}
     if (rules.get("verification_plan") or {}).get("case_coverage"):
@@ -234,7 +242,7 @@ def check_snapshot(base, issue_key, snapshot):
         try:
             version = describe(project_rules.product_root_from_station(base))
             publication, summaries = test_coverage.publication_problems(
-                submission_task, packet, quality.replay(quality.load(base, task)), quality.context(base, task), rules, version)
+                submission_task, packet, model, context, rules, version, linked_tests=linked_tests)
         except (ValueError, OSError) as error:
             publication = ["PR 测试总结无法核验：" + str(error)]
         groups["pr_publication"] = publication

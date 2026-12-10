@@ -107,8 +107,12 @@ def identity(base, issue, repo, pr):
 
 def state_path(base, issue_key, pr, repo=None):
     key = identity(base, issue_key, repo, pr)
+    return path_for_identity(base, key)
+
+
+def path_for_identity(base, key):
     suffix = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:24]
-    return task_store.task_directory(base, issue_key) / ("ci-%s.json" % suffix)
+    return task_store.task_directory(base, key["issue_key"]) / ("ci-%s.json" % suffix)
 
 
 def _read_state(path):
@@ -151,9 +155,18 @@ def save_state(base, issue_key, pr, state, repo=None):
 
 def current_states(base, task):
     states = []
+    withdrawn = task_store.withdrawn_repositories(task)
     for path in sorted(task_store.task_directory(base, task["issue_key"]).glob("ci-*.json")):
         st = _read_state(path)
         if st.get("run_id") != task["run_id"]:
+            continue
+        if st.get("repository") in withdrawn:
+            # watch 可以观察同仓其它分支的 PR；它们的 CI 同样留作本 run 历史。
+            identity_fields = ("schema_version", "issue_key", "run_id", "repository", "pr")
+            key = {field: st.get(field) for field in identity_fields}
+            if (key["issue_key"] != task["issue_key"] or not isinstance(key["pr"], str)
+                    or not re.fullmatch(r"[1-9][0-9]*", key["pr"]) or path != path_for_identity(base, key)):
+                raise ValueError("已撤回仓的 CI 历史路径与身份不一致")
             continue
         checked = load_state(base, task["issue_key"], st.get("pr"), st.get("repository"))
         if checked != st:
