@@ -1302,7 +1302,7 @@ release_validate_pr_binding() {
 # 保留既有 step-result/v2 与 Hotfix 字段，额外表达交付后的同步待办。
 release_result_json() {
   python3 - "$1" <<'PY'
-import json, sys
+import json, re, sys
 value = json.loads(sys.argv[1])
 waiting = value.get('status') == 'waiting_for_manual_merge'
 pending = value.get('develop_sync_status') not in (None, 'synced')
@@ -1321,6 +1321,12 @@ if waiting or pending:
                              question=remaining[0], choices=[dict(id='resolve', label='处理待办', recommended=True)],
                              submit=dict(operation='submit_decision', effect='record_only'),
                              call=dict(operation='submit_decision', argv=[]))
+issue_key = value.get('jira_id') or ''
+if re.fullmatch(r'AO-[1-9][0-9]*', issue_key) and (waiting or value.get('delivery_status') == 'published'):
+    target = '评审中' if waiting else '待验收'
+    value['jira_follow_up'] = dict(issue_key=issue_key, target_status=target, status='not_attempted',
+                                   guide='docs/maintenance-guide.md#维护工单状态同步')
+    remaining.append(f'使用原生 Jira 回读并同步 {issue_key} 至「{target}」，按实际结果汇报')
 if value.get('version') and not waiting:
     value['tag_commit'] = value.get('merge_commit', '')
     value['archive_branch'] = 'release/' + value['version']
