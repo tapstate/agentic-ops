@@ -63,7 +63,7 @@ PR 正文传输完整性属于质量证据主题：[扩展使用总纲](usage/RE
 
 功能开发准入由[质量检查与证据](usage/quality-checkpoints.md#功能方案完整性与一次决策包)说明 Q2 聚合检查、环境依赖阶段及 Jira 同阶段采集，[TapData 构建运行指引](../projects/tapdata/runbooks/build-test-and-local-run.md#方案阶段环境预检)负责环境输入、加载验证和不猜测配置的操作依据。计划声明与实际执行证据分开，不新增环境台账或审批。
 
-同周期方案返工由[工位合同](architecture/single-task-station.md)定义原 run、追加基线和失败恢复，[任务授权指引](usage/task-authorization.md)维护 prepare/apply/abort 操作；质量文档负责受影响证据，项目 Profile 限定可增仓集合。
+同周期方案返工由[工位合同](architecture/single-task-station.md#同周期方案修订)定义原 run、增仓、撤回及失败恢复，[任务授权指引](usage/task-authorization.md#同周期方案返工)说明 prepare、apply 和 abort 的操作。项目 Profile 限定可增仓和可撤回的仓库范围。
 
 质量输入格式预检和完成等待合并的使用边界由[扩展使用总纲](usage/README.md)导航至质量与任务授权指引；质量执行事件的当前兼容限制引用工位合同和更新指引。
 

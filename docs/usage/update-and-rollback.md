@@ -108,7 +108,7 @@ python3 <候选>/bootstrap/installation_update.py --product-root <原安装> --m
 
 ## 第二阶段：跨版本编排
 
-升级器只编排产品切换，不读取 current task、operation 或 runtime，也不实现任务清理。新版功能校验模式与旧 epoch 模式的唯一边界见[工位合同](../architecture/single-task-station.md#当前实现的兼容与切换边界)。有工位时跨 epoch 更新要求停写声明；旧模式目标仍要求空登记。回退不转换任务，新版已经产生的状态不能交给旧版猜测采用。
+升级器只编排产品切换。回退需要核实撤回兼容性时，由 Workflow 只读检查受影响工位，仍有不兼容状态时保留当前安装。功能校验模式、旧 epoch 模式和可选仓撤回的回退边界见[工位合同](../architecture/single-task-station.md#当前实现的兼容与切换边界)。有工位时跨 epoch 更新要求停写声明。回退不转换或清理任务，新版已经产生的状态不能交给旧版猜测采用。
 
 ## 任务处理中升级后继续
 

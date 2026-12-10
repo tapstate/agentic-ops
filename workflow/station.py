@@ -220,6 +220,8 @@ def scope_change(base, issue, run_id, revision, operation_id, name, work_branch,
         previous = operations.read(base)
         if not previous or previous["operation_id"] != operation_id:
             task_store.require_development(base, task)
+            if name in task_store.withdrawn_repositories(task):
+                raise ValueError("已撤回的可选仓不能在同一 run 重新登记：" + name)
             if name in task.get("task_repositories", {}):
                 raise ValueError("仓库已经登记；不能覆盖本次修改与交付绑定")
         value = task["engineering_baseline"]
@@ -368,10 +370,14 @@ def evaluate_completion(base, task):
     except (ValueError, OSError) as error:
         observed = {}
         problems.append("完成前源码核验失败：%s" % error)
+    withdrawn = task_store.withdrawn_repositories(task)
     for name, state in observed.items():
         if state["dirty"]:
             problems.append("完成前源码必须洁净：" + name)
         entry = task["engineering_baseline"]["repositories"][name]
+        if name in withdrawn and state["head"] == entry["commit_sha"]:
+            dispositions[name] = "withdrawn"
+            continue
         binding = task["task_repositories"].get(name)
         follow_up = ((binding or {}).get("observation") or {}).get("follow_up_after_pr")
         if state["head"] == entry["commit_sha"] and not follow_up:

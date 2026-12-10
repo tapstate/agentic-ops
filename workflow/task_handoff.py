@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import tempfile
-from workflow import engineering_baseline as baseline, project_rules, repair_delivery, repository_delivery
+from workflow import engineering_baseline as baseline, project_rules, repair_delivery, repository_delivery, task_store
 from workflow import station_source as source
 
 FORMAT = 'agenticops-handoff-v3'
@@ -57,6 +57,17 @@ def fetch_handoff_commit(origin, sha, alternative=None):
     raise ValueError('归档提交无法从远端准确取回：' + sha)
 
 
+def restored_withdrawals(task):
+    """原范围接续保留撤回事实。换修复线重新确认工程和当前验收范围。"""
+    saved = task.get('facts', {}).get('handoff_resume', {})
+    if saved.get('repair_line'):
+        return {}
+    frozen = task.get('engineering_baseline', {}).get('repositories', {})
+    return {name: row for name, row in saved.get('repositories', {}).items()
+            if row.get('disposition') == 'withdrawn' and name in frozen
+            and row.get('baseline_sha') == frozen[name]['commit_sha']}
+
+
 def prepare(base, task, supplied):
     """Agent 提供语义总结；程序补齐代码事实，输出可直接保存的接续正文。"""
     required = {'plan', 'progress', 'remaining', 'environment'}
@@ -75,6 +86,10 @@ def prepare(base, task, supplied):
     if repair_line and discard:
         raise ValueError('已验收合并的修复线应保留交付事实')
     repositories = {}
+    withdrawn = task_store.withdrawn_repositories(task)
+    restored = restored_withdrawals(task)
+    from workflow import jira_tests
+    withdrawn_tests = jira_tests.withdrawn_test_ownership(base, task)
     for name, entry in sorted(frozen['repositories'].items()):
         binding = bindings.get(name)
         row = {'baseline_sha': entry['commit_sha']}
@@ -89,6 +104,21 @@ def prepare(base, task, supplied):
         source.require_clean(path)
         branch = source.git(path, 'branch', '--show-current').stdout.strip()
         head = source.git(path, 'rev-parse', 'HEAD').stdout.strip()
+        if name in withdrawn or (name in restored and not binding):
+            if head != entry['commit_sha']:
+                raise ValueError('已撤回仓出现新的本地提交，先核实保全：' + name)
+            fetch_handoff_commit(entry['origin'], head)
+            if name in withdrawn:
+                history = withdrawn[name]
+                row.update(disposition='withdrawn', decision_ref=history['decision_ref'],
+                           work_branch=history['binding']['work_branch'], target_branch=history['binding']['target_branch'],
+                           remote_head=history['remote_head'],
+                           pull_requests=history['pull_requests'], owner=history['owner'], handoff_ref=history['handoff_ref'])
+            else:
+                row = dict(restored[name])
+            row['jira_test_keys'] = withdrawn_tests.get(name, [])
+            repositories[name] = row
+            continue
         if binding and branch != binding['work_branch']:
             raise ValueError('归档源码不在登记工作分支：' + name)
         if head == entry['commit_sha']:
@@ -162,7 +192,6 @@ def continuation_input(packet):
     """只提取既有接管入口需要的代码引用，不导入阶段、授权或 PASS。"""
     if not isinstance(packet, dict) or packet.get('format') not in (FORMAT, 'agenticops-handoff-v2', 'agenticops-handoff-v1') or not isinstance(packet.get('repositories'), dict):
         raise ValueError('接续材料格式不符，先依据当前合同核实并补齐')
-    from workflow import task_store
     task_store.validate_issue_key(packet.get('issue_key'))
     repair_line = packet.get('repair_line')
     if repair_line is not None:
@@ -199,7 +228,14 @@ def continuation_input(packet):
                     raise ValueError('接续提交必须为完整 SHA：' + name)
             baseline.ref_name(row.get('work_branch'))
             result[name] = {key: row[key] for key in ('work_branch', 'baseline_sha', 'expected_head')}
-        elif row.get('disposition') == 'baseline':
+        elif row.get('disposition') in ('baseline', 'withdrawn'):
+            if row['disposition'] == 'withdrawn':
+                from workflow import jira_tests
+                baseline.text(row.get('decision_ref'), '撤回确认来源')
+                keys = row.get('jira_test_keys', [])
+                if (not isinstance(keys, list) or any(not jira_tests.valid_test_key(key) for key in keys)
+                        or len(keys) != len(set(keys))):
+                    raise ValueError('撤回仓的 Jira Test 归属记录无效：' + name)
             if not isinstance(row.get('baseline_sha'), str) or not baseline.SHA.fullmatch(row['baseline_sha']):
                 raise ValueError('接续固定基线必须为完整 SHA：' + name)
             result[name] = {'baseline_sha': row['baseline_sha']}
@@ -284,6 +320,8 @@ def restore(base, packet, expected_digest, expected_run_id, expected_revision, s
             binding = task['task_repositories'].get(name)
             entry = task['engineering_baseline']['repositories'].get(name)
             if set(row) == {'baseline_sha'}:
+                if packet['repositories'][name]['disposition'] == 'withdrawn' and binding:
+                    raise ValueError('撤回仓应按配套源码接续，不能恢复开发绑定：' + name)
                 if not entry or entry['commit_sha'] != row['baseline_sha']:
                     raise ValueError('先通过正常接管入口恢复固定基线：' + name)
                 path = source.repository_path(base, name)

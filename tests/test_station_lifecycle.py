@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """单工位顺序复用、归档不可变与失败占用的真实 Git 回归。"""
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 import shutil
 import subprocess
@@ -679,6 +680,459 @@ class StationTests(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaises(ValueError):
                 station_replan.prepare(self.ws, task["issue_key"], task["run_id"], request)
         self.assertEqual(before, {str(p): p.read_bytes() for p in self.ws.rglob("*") if p.is_file()})
+
+    def withdrawal_fixture(self, additional_optional=None, *, include_pr=True):
+        from workflow import ci, station_replan
+        self.prepare_engineering()
+        optional = "tapdata/t-layer3-test"
+        remote = self.root / "optional.git"
+        self.git(self.root, "clone", "--bare", str(self.seed), str(remote))
+        catalog_path = self.product / "projects/tapdata/repositories.json"
+        catalog = json.loads(catalog_path.read_text())
+        catalog["repositories"][optional]["origin"] = str(remote)
+        self.write(catalog_path, catalog)
+        if additional_optional:
+            profile_path = self.product / "projects/tapdata/engineering-profiles.json"
+            profiles = json.loads(profile_path.read_text())
+            profiles["profiles"]["full-application"]["optional_repositories"].append(additional_optional)
+            self.write(profile_path, profiles)
+        task, prepared = self.replan_fixture(addition=True)
+        issue, run = task["issue_key"], task["run_id"]
+        station_replan.apply(self.ws, issue, run, task["_revision"], "op-withdraw-add", prepared, "fixture:add")
+        task = task_store.read_task(self.ws)
+        branch = task["task_repositories"][optional]["work_branch"]
+        path = self.ws / "source" / optional
+        self.git(self.seed, "commit", "--allow-empty", "-m", "test candidate")
+        head = self.git(self.seed, "rev-parse", "HEAD")
+        self.git(self.seed, "push", str(remote), "HEAD:refs/heads/" + branch)
+        if include_pr:
+            self.git(self.seed, "push", str(remote), "HEAD:refs/pull/523/head")
+        self.assertNotEqual(self.git(path, "rev-parse", "HEAD"), head)
+        (self.ws / "source/tapdata/tapdata/file.txt").write_text("baseline\n")
+        task["stage"] = "ci_validation"
+        if include_pr:
+            next(row for row in task["repositories"] if row["repository"] == optional)["pull_request"] = "523"
+        task_store.write_task(self.ws, task)
+        task = task_store.read_task(self.ws)
+        ci_path = None
+        if include_pr:
+            ci_path = ci.state_path(self.ws, issue, "523", optional)
+            self.write(ci_path, dict(ci.identity(self.ws, issue, optional, "523"), revision=1, history=[]))
+        readback = {"repository": optional, "head_repository": optional, "head_branch": branch, "complete": True,
+                    "source_ref": "fixture:github", "observed_at": "2026-11-01T03:00:00+00:00",
+                    "pull_requests": ([{"number": 523, "head": head, "target_branch": "develop", "state": "OPEN", "merged": False}]
+                                      if include_pr else [])}
+        request = {"reason": "原测试 PR 独立交接", "facts": {}, "repositories": {}, "additions": {},
+                   "withdrawals": {optional: {"owner": "tester", "handoff_ref": "fixture:handoff", "readback": readback}},
+                   "impact": {"repositories": [optional], "items": [], "rationale": "本任务仅交付主仓"}}
+        return task, optional, request, ci_path
+
+    def test_withdrawal_with_open_pr_preserves_history_and_continues_same_run(self):
+        from workflow import ci, pr_ready, quality, station_replan, station_source, task_handoff
+        task, optional, request, ci_path = self.withdrawal_fixture()
+        issue, run = task["issue_key"], task["run_id"]
+        archived_ci = ci_path.read_bytes()
+        observed_other_pr = ci.load_state(self.ws, issue, 524, optional)
+        ci.save_state(self.ws, issue, 524, observed_other_pr, optional)
+        other_ci_path = ci.state_path(self.ws, issue, 524, optional)
+        archived_other_ci = other_ci_path.read_bytes()
+        prepared = station_replan.prepare(self.ws, issue, run, request)
+        args = (self.ws, issue, run, task["_revision"], "op-withdraw-apply", prepared, "fixture:withdraw")
+        pending = station_replan.apply(*args)
+        self.assertEqual("awaiting_withdrawal_readback", pending["phase"])
+        readback = dict(request["withdrawals"][optional]["readback"], observed_at=datetime.now(timezone.utc).isoformat())
+        original_receipt = station_operation.receipt
+        original_write = task_store.write_task
+        transition = {}
+
+        def note_execution_before_switch(base, updated):
+            transition.setdefault("old_scope_executed_at", datetime.now(timezone.utc).isoformat())
+            return original_write(base, updated)
+
+        def crash_after_write(base, operation, step, value):
+            if step == "current":
+                raise OSError("crash after withdrawal")
+            return original_receipt(base, operation, step, value)
+
+        with (mock.patch.object(task_store, "write_task", side_effect=note_execution_before_switch),
+              mock.patch.object(station_operation, "receipt", side_effect=crash_after_write), self.assertRaises(OSError)):
+            station_replan.apply(*args, {optional: readback})
+        pending_current = task_store.read_task(self.ws)
+        self.assertTrue(pending_current["history"][-1].get("evidence_boundary_pending"))
+        with self.assertRaisesRegex(ValueError, "新方案已写入"):
+            station_replan.abort(self.ws, issue, run, args[4], "fixture:abort")
+
+        def crash_after_boundary(base, operation, step, value):
+            if step == "evidence_boundary":
+                raise OSError("crash after boundary")
+            return original_receipt(base, operation, step, value)
+
+        with mock.patch.object(station_operation, "receipt", side_effect=crash_after_boundary), self.assertRaises(OSError):
+            station_replan.apply(*args)
+        stored = task_store.read_task(self.ws)
+        with self.assertRaisesRegex(ValueError, "新方案已写入"):
+            station_replan.abort(self.ws, issue, run, args[4], "fixture:abort")
+        station_replan.apply(*args)
+        current = task_store.read_task(self.ws)
+        self.assertEqual(stored, current)
+        boundary = task_store.replan_evidence_boundary(current["history"][-1])
+        old = transition["old_scope_executed_at"]
+        self.assertGreater(datetime.fromisoformat(boundary), datetime.fromisoformat(old))
+        ctx = {"execution_scope_boundaries": {"case-a": boundary}}
+        self.assertFalse(quality.execution_in_scope({"executed_at": old, "observed_at": old}, "case-a", ctx))
+        self.assertEqual(run, current["run_id"])
+        self.assertEqual(task["engineering_baseline"], current["engineering_baseline"])
+        self.assertNotIn(optional, current["task_repositories"])
+        self.assertIn("已记录撤回仓", station_replan.rollback_problem(self.ws, self.product))
+        history = task_store.withdrawn_repositories(current)[optional]
+        self.assertEqual(task["task_repositories"][optional], history["binding"])
+        self.assertEqual("fixture:handoff", history["handoff_ref"])
+        self.assertEqual([], ci.current_states(self.ws, current))
+        self.assertEqual(archived_ci, ci_path.read_bytes())
+        self.assertEqual(archived_other_ci, other_ci_path.read_bytes())
+        packet_path = task_store.interaction_path(self.ws, issue, run, "pr-ready-input.json")
+        self.write(packet_path, {"schema_version": 1, "issue_key": issue, "run_id": run,
+                                 "pull_requests": [{"repository": optional, "number": 523}]})
+        self.assertEqual([], pr_ready.submission_input(self.ws, current)["pull_requests"])
+        self.assertNotIn(optional, station_source.readiness_snapshot(self.ws, current)["bindings"])
+        with self.assertRaisesRegex(ValueError, "不能在同一 run 重新登记"):
+            station.scope_change(self.ws, issue, run, current["_revision"], "op-withdraw-readd", optional,
+                                 None, "develop", ["file.txt"], "fixture:test")
+        handoff = task_handoff.prepare(self.ws, current, {key: "fixture" for key in ("plan", "progress", "remaining", "environment")})["packet"]
+        self.assertEqual("withdrawn", handoff["repositories"][optional]["disposition"])
+        fixed = task["engineering_baseline"]["repositories"][optional]["commit_sha"]
+        continuations = task_handoff.continuation_input(handoff)
+        self.assertEqual({"baseline_sha": fixed}, continuations[optional])
+        current["stage"] = "ci_validation"
+        with mock.patch.object(task_checks, "check_advance", return_value=[]):
+            result = station.evaluate_completion(self.ws, current)
+        self.assertTrue(result["ready"], result["problems"])
+        self.assertEqual("withdrawn", result["proof"]["dispositions"][optional])
+        self.git(self.seed, "push", str(self.root / "optional.git"), "develop")
+        old_station = self.ws
+        self.ws = self.root / "new-station"
+        for name in ("source", "config", "runtime", ".agenticops"):
+            (self.ws / name).mkdir(parents=True)
+        for filename in ("station.json", "init.json"):
+            shutil.copy2(old_station / ".agenticops" / filename, self.ws / ".agenticops" / filename)
+        task_store.initialize_current(self.ws)
+        from station_fixture import coordination_proof, ownership_snapshot
+        coordination_proof(self.ws, issue)
+        takeover = dict(self.request, optional_repositories=[optional], continuations=continuations,
+                        jira_snapshot=ownership_snapshot(self.ws, issue))
+        station.takeover(self.ws, takeover, "op-withdrawn-continuation", 0)
+        restored = task_store.read_task(self.ws)
+        self.assertEqual(fixed, self.git(self.ws / "source" / optional, "rev-parse", "HEAD"))
+        self.assertNotIn(optional, restored["task_repositories"])
+        self.assertEqual("restored", task_handoff.restore(self.ws, handoff, baseline.digest(handoff),
+            restored["run_id"], restored["_revision"], "fixture:jira", "确认接续", [])["status"])
+        self.assertIn("已记录撤回仓", station_replan.rollback_problem(self.ws, self.product))
+        second_handoff = task_handoff.prepare(self.ws, task_store.read_task(self.ws),
+            {key: handoff[key] for key in ("plan", "progress", "remaining", "environment")})["packet"]
+        self.assertEqual(handoff["repositories"][optional], second_handoff["repositories"][optional])
+        self.assertEqual(continuations[optional], task_handoff.continuation_input(second_handoff)[optional])
+
+    def test_withdrawal_archive_preserves_independent_target_without_pr(self):
+        from workflow import station_replan, task_handoff
+
+        task, optional, request, _ = self.withdrawal_fixture(include_pr=False)
+        issue, run = task["issue_key"], task["run_id"]
+        task.pop("repositories")
+        task["task_repositories"][optional]["target_branch"] = "main"
+        task_store.write_task(self.ws, task)
+        task = task_store.read_task(self.ws)
+        prepared = station_replan.prepare(self.ws, issue, run, request)
+        args = (self.ws, issue, run, task["_revision"], "op-withdraw-target", prepared, "fixture:withdraw")
+        station_replan.apply(*args)
+        readback = dict(request["withdrawals"][optional]["readback"], observed_at=datetime.now(timezone.utc).isoformat())
+        station_replan.apply(*args, {optional: readback})
+        current = task_store.read_task(self.ws)
+        packet = task_handoff.prepare(self.ws, current,
+            {key: "fixture" for key in ("plan", "progress", "remaining", "environment")})["packet"]
+        row = packet["repositories"][optional]
+        self.assertEqual([], row["pull_requests"])
+        self.assertEqual("main", row["target_branch"])
+        self.assertNotEqual(row["baseline_sha"], row["remote_head"])
+
+    def test_rollback_accepts_ordinary_fixed_baseline_continuation(self):
+        from workflow import station_replan
+
+        self.prepare_engineering(count=2)
+        repository = "tapdata/tapdata-common-lib"
+        self.request["continuations"] = {repository: {"baseline_sha": self.git(self.seed, "rev-parse", "HEAD")}}
+        task = self.takeover()
+        self.assertEqual(self.request["continuations"], task["engineering_baseline"]["resolution_input"]["continuations"])
+        self.assertIsNone(station_replan.rollback_problem(self.ws, self.product))
+
+    def test_ordinary_replan_keeps_legacy_intent_and_rollback_detects_new_intent(self):
+        from workflow import station_replan
+
+        task, prepared = self.replan_fixture()
+        args = (self.ws, task["issue_key"], task["run_id"], task["_revision"],
+                "op-replan-rollback", prepared, "fixture:confirmed")
+        with mock.patch.object(task_store, "write_task", side_effect=OSError("interrupt before current")):
+            with self.assertRaises(OSError):
+                station_replan.apply(*args)
+        operation = station_operation.read(self.ws)
+        event = operation["steps"]["current"]["expected"]["history"][-1]
+        self.assertNotIn("ts", event)
+        self.assertIsNone(station_replan.rollback_problem(self.ws, self.product))
+        event["ts"] = datetime.now(timezone.utc).isoformat()
+        station_operation.save(self.ws, operation)
+        self.assertIn("返工操作", station_replan.rollback_problem(self.ws, self.product) or "")
+        self.assertEqual("done", station_replan.apply(*args)["status"])
+        self.assertIsNone(station_replan.rollback_problem(self.ws, self.product))
+
+    def test_withdrawal_recovery_requires_new_readback_until_current_is_written(self):
+        from workflow import station_replan
+        task, optional, request, _ = self.withdrawal_fixture()
+        issue, run = task["issue_key"], task["run_id"]
+        prepared = station_replan.prepare(self.ws, issue, run, request)
+        args = (self.ws, issue, run, task["_revision"], "op-withdraw-retry", prepared, "fixture:withdraw")
+        original = request["withdrawals"][optional]["readback"]
+        station_replan.apply(*args)
+        first = dict(original, observed_at=datetime.now(timezone.utc).isoformat())
+        interrupted = {}
+
+        def crash_before_current(*_):
+            interrupted.update(original, observed_at=datetime.now(timezone.utc).isoformat())
+            raise OSError("crash before writing current")
+
+        with mock.patch.object(task_store, "write_task", side_effect=crash_before_current), self.assertRaises(OSError):
+            station_replan.apply(*args, {optional: first})
+        self.assertIn(optional, task_store.read_task(self.ws)["task_repositories"])
+        pending = station_replan.apply(*args, {optional: interrupted})
+        self.assertEqual("awaiting_withdrawal_readback", pending["phase"])
+        with self.assertRaisesRegex(ValueError, "本次工位准备完成后"):
+            station_replan.apply(*args, {optional: interrupted})
+        latest = dict(first, observed_at=datetime.now(timezone.utc).isoformat(), source_ref="fixture:retry")
+        station_replan.apply(*args, {optional: latest})
+        current = task_store.read_task(self.ws)
+        self.assertEqual(latest, current["history"][-1]["withdrawal_readbacks"][optional])
+        self.assertEqual("done", station_replan.apply(*args)["status"])
+
+    def test_withdrawal_requires_pr_readback_after_local_preparation(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        from workflow import quality, station_replan, station_source, task as task_cli
+        addition = "tapdata/tapdata-web"
+        task, optional, request, _ = self.withdrawal_fixture(additional_optional=addition)
+        issue, run = task["issue_key"], task["run_id"]
+        rules_path = self.product / "projects/tapdata/quality.json"
+        rules = json.loads(rules_path.read_text())
+        rules["task_classes"].append(task["task_class"])
+        self.write(rules_path, rules)
+        main = "tapdata/tapdata"
+        item = "optional-case"
+        head = self.git(self.ws / "source" / optional, "rev-parse", "HEAD")
+        plan = {"id": item, "checkpoint": "q4-acceptance", "timing": "after_fix", "case_ref": "TAP-T2",
+                "case_version": "v1", "case_status": "existing", "method": "integration", "repository": optional,
+                "target_revision": head, "criterion": "验证辅助仓", "expected_result": "PASS", "scope": "fixture"}
+        quality.apply(self.ws, issue, run, 0, {"action": "item", "payload": {"plan": plan, "reason": "登记配套检查"}})
+        cross_request = {"reason": "配套场景原需跨仓运行", "facts": {"fix_plan": "两仓协作验收"},
+                         "repositories": {}, "additions": {},
+                         "impact": {"repositories": [main, optional], "items": [item], "rationale": "验证两仓",
+                                    "cross_repository_checks": {item: [main, optional]}}}
+        cross_prepared = station_replan.prepare(self.ws, issue, run, cross_request)
+        station_replan.apply(self.ws, issue, run, task["_revision"], "op-withdraw-deps", cross_prepared, "fixture:deps")
+        task = task_store.read_task(self.ws)
+        self.assertEqual({item: [main, optional]}, task["replan"]["item_dependencies"])
+        head = self.git(self.seed, "rev-parse", "develop")
+        self.git(self.seed, "push", str(self.remote), "develop")
+        request["additions"][addition] = {"scope": ["file.txt"], "verification": "fixture",
+                                          "ref_name": "develop", "commit_sha": head}
+        request["impact"]["repositories"].append(addition)
+        request["impact"]["items"].append(item)
+        with self.assertRaisesRegex(ValueError, "联合验收须明确替代检查"):
+            station_replan.prepare(self.ws, issue, run, request)
+        replacement = dict(plan, id="main-replacement", repository=main, case_ref="fixture:main")
+        quality.apply(self.ws, issue, run, 1, {"action": "item", "payload": {
+            "plan": replacement, "reason": "保留主仓的验收覆盖"}})
+        request["impact"]["items"].append(replacement["id"])
+        request["impact"]["replacement_checks"] = {item: [replacement["id"]]}
+        with self.assertRaisesRegex(ValueError, "联合验收涉及的保留仓未列入影响范围"):
+            station_replan.prepare(self.ws, issue, run, request)
+        request["impact"]["repositories"].append(main)
+        original_quality = quality.load(self.ws, task)
+        prepared = station_replan.prepare(self.ws, issue, run, request)
+        self.assertEqual({"TAP-T2": [optional, main]}, prepared["jira_test_coverage"])
+        args = (self.ws, issue, run, task["_revision"], "op-withdraw-final", prepared, "fixture:withdraw")
+        original = request["withdrawals"][optional]["readback"]
+        before_apply = dict(original, observed_at=datetime.now(timezone.utc).isoformat())
+        # 数据下载或补修期间 PR 关闭，所有已知 Git refs 仍不变。
+        pending = station_replan.apply(*args, {optional: before_apply})
+        self.assertEqual("running", pending["status"])
+        self.assertEqual("awaiting_withdrawal_readback", pending["phase"])
+        prepared_path = self.root / "prepare.json"
+        self.write(prepared_path, prepared)
+        stdout = StringIO()
+        with redirect_stdout(stdout):
+            code = task_cli.cmd_replan(SimpleNamespace(replan_action="apply", dir=self.ws, issue_key=issue,
+                expected_run_id=run, expected_revision=task["_revision"], operation_id=args[4], input=prepared_path,
+                decision_ref=args[6], withdrawal_readback=None))
+        self.assertEqual(2, code)
+        self.assertEqual(pending["withdrawal_readback_after"], json.loads(stdout.getvalue())["withdrawal_readback_after"])
+        self.assertEqual(head, self.git(self.ws / "source" / addition, "rev-parse", "HEAD"))
+        self.assertNotIn(addition, task_store.read_task(self.ws)["task_repositories"])
+        self.assertIn(optional, task_store.read_task(self.ws)["task_repositories"])
+        with self.assertRaisesRegex(ValueError, "本次工位准备完成后"):
+            station_replan.apply(*args, {optional: before_apply})
+        closed = dict(original, observed_at=datetime.now(timezone.utc).isoformat(),
+                      pull_requests=[dict(original["pull_requests"][0], state="CLOSED")])
+        with mock.patch.object(station_source, "prepare_repositories") as prepare_sources:
+            with self.assertRaisesRegex(ValueError, "事实已变化"):
+                station_replan.apply(*args, {optional: closed})
+            prepare_sources.assert_not_called()
+        self.assertIn(optional, task_store.read_task(self.ws)["task_repositories"])
+        # 同一已确认状态重新出现时，只需重新回读，源码准备仍沿原操作保留。
+        station_replan.apply(*args)
+        reopened = dict(original, observed_at=datetime.now(timezone.utc).isoformat())
+        self.assertEqual("done", station_replan.apply(*args, {optional: reopened})["status"])
+        current = task_store.read_task(self.ws)
+        self.assertNotIn(optional, current["task_repositories"])
+        self.assertIn(addition, current["task_repositories"])
+        self.assertNotIn("item_dependencies", current["replan"])
+        self.assertEqual({item: [main, optional]}, current["history"][-2]["request"]["impact"]["cross_repository_checks"])
+        self.assertEqual(prepared["jira_test_coverage"], current["history"][-1]["jira_test_coverage"])
+        self.assertEqual(original_quality, quality.load(self.ws, current))
+
+    def test_withdrawal_rejects_changed_pr_and_missing_handoff(self):
+        from workflow import station_replan
+        task, optional, request, _ = self.withdrawal_fixture()
+        issue, run = task["issue_key"], task["run_id"]
+        row = request["withdrawals"][optional]
+        handoff = row.pop("handoff_ref")
+        with self.assertRaisesRegex(ValueError, "独立交接来源"):
+            station_replan.prepare(self.ws, issue, run, request)
+        row["handoff_ref"] = handoff
+        prepared = station_replan.prepare(self.ws, issue, run, request)
+        stale = dict(row["readback"], observed_at="2026-11-01T03:01:00+00:00")
+        self.assertLess(datetime.fromisoformat(stale["observed_at"]), datetime.fromisoformat(prepared["prepared_at"]))
+        with self.assertRaisesRegex(ValueError, "本次 prepare 完成后"):
+            station_replan.apply(self.ws, issue, run, task["_revision"], "op-withdraw-stale", prepared,
+                                 "fixture:withdraw", {optional: stale})
+        readback = dict(row["readback"], observed_at=datetime.now(timezone.utc).isoformat())
+        for merged, error in ((True, "已合并"), (False, "事实已变化")):
+            with self.subTest(merged=merged), self.assertRaisesRegex(ValueError, error):
+                latest = dict(readback, pull_requests=[dict(readback["pull_requests"][0], state="CLOSED", merged=merged)])
+                station_replan.apply(self.ws, issue, run, task["_revision"], "op-withdraw-drift", prepared,
+                                     "fixture:withdraw", {optional: latest})
+        self.assertEqual(task, task_store.read_task(self.ws))
+
+    def test_withdrawal_allows_closed_pr_at_baseline_without_handoff(self):
+        from workflow import station_replan
+
+        task, optional, request, _ = self.withdrawal_fixture()
+        issue, run = task["issue_key"], task["run_id"]
+        frozen = task["engineering_baseline"]["repositories"][optional]["commit_sha"]
+        branch = task["task_repositories"][optional]["work_branch"]
+        remote = self.root / "optional.git"
+        self.git(remote, "update-ref", "refs/pull/523/head", frozen)
+        self.git(remote, "update-ref", "refs/heads/" + branch, frozen)
+        readback = request["withdrawals"][optional]["readback"]
+        readback["pull_requests"][0].update(head=frozen, state="CLOSED", target_branch="maintenance/deleted")
+        request["withdrawals"][optional] = {"readback": readback}
+        prepared = station_replan.prepare(self.ws, issue, run, request)
+        args = (self.ws, issue, run, task["_revision"], "op-withdraw-closed", prepared, "fixture:withdraw")
+        station_replan.apply(*args)
+        fresh = dict(readback, observed_at=datetime.now(timezone.utc).isoformat())
+        self.assertEqual("done", station_replan.apply(*args, {optional: fresh})["status"])
+        self.assertNotIn(optional, task_store.read_task(self.ws)["task_repositories"])
+
+    def test_withdrawal_requires_target_of_closed_pr_with_candidate(self):
+        from workflow import station_replan
+
+        task, optional, request, _ = self.withdrawal_fixture()
+        issue, run = task["issue_key"], task["run_id"]
+        readback = request["withdrawals"][optional]["readback"]
+        branch = "maintenance/deleted"
+        readback["pull_requests"][0].update(state="CLOSED", target_branch=branch)
+        expected = "撤回仓远端目标分支无法核实.*" + branch
+        with self.assertRaisesRegex(ValueError, expected):
+            station_replan.prepare(self.ws, issue, run, request)
+        remote = self.root / "optional.git"
+        frozen = task["engineering_baseline"]["repositories"][optional]["commit_sha"]
+        self.git(remote, "update-ref", "refs/heads/" + branch, frozen)
+        prepared = station_replan.prepare(self.ws, issue, run, request)
+        args = (self.ws, issue, run, task["_revision"], "op-withdraw-missing-base", prepared, "fixture:withdraw")
+        station_replan.apply(*args)
+        self.git(remote, "update-ref", "-d", "refs/heads/" + branch)
+        latest = dict(readback, observed_at=datetime.now(timezone.utc).isoformat())
+        with self.assertRaisesRegex(ValueError, expected):
+            station_replan.apply(*args, {optional: latest})
+        self.assertIn(optional, task_store.read_task(self.ws)["task_repositories"])
+
+    def test_withdrawal_detects_drift_of_pr_target_other_than_task_target(self):
+        from workflow import station_replan
+
+        task, optional, request, _ = self.withdrawal_fixture()
+        issue, run = task["issue_key"], task["run_id"]
+        readback = request["withdrawals"][optional]["readback"]
+        candidate = readback["pull_requests"][0]["head"]
+        readback["pull_requests"][0]["target_branch"] = "main"
+        prepared = station_replan.prepare(self.ws, issue, run, request)
+        args = (self.ws, issue, run, task["_revision"], "op-withdraw-other-base", prepared, "fixture:withdraw")
+        station_replan.apply(*args)
+        fresh = dict(readback, observed_at=datetime.now(timezone.utc).isoformat())
+        # 模拟 PR 合到 main 并保留工作分支，登记的 develop 与 PR Head 均未变化。
+        self.git(self.root / "optional.git", "update-ref", "refs/heads/main", candidate)
+        with self.assertRaisesRegex(ValueError, "候选已进入.*目标分支"):
+            station_replan.apply(*args, {optional: fresh})
+        self.assertIn(optional, task_store.read_task(self.ws)["task_repositories"])
+
+    def test_withdrawal_rejects_candidate_in_target_history_without_pr(self):
+        from workflow import station_replan
+
+        task, optional, request, _ = self.withdrawal_fixture(include_pr=False)
+        issue, run = task["issue_key"], task["run_id"]
+        remote = self.root / "optional.git"
+        target_ref = "refs/heads/" + task["task_repositories"][optional]["target_branch"]
+        prior_target = self.git(remote, "rev-parse", target_ref)
+        self.git(self.seed, "push", str(remote), "HEAD:" + target_ref)
+        with self.assertRaisesRegex(ValueError, "候选已进入.*目标分支"):
+            station_replan.prepare(self.ws, issue, run, request)
+        self.git(remote, "update-ref", target_ref, prior_target)
+        prepared = station_replan.prepare(self.ws, issue, run, request)
+        args = (self.ws, issue, run, task["_revision"], "op-withdraw-delivered", prepared, "fixture:withdraw")
+        station_replan.apply(*args)
+        candidate = self.git(self.seed, "rev-parse", "HEAD")
+        self.git(self.seed, "commit", "--allow-empty", "-m", "remote target moves beyond candidate")
+        target = self.git(self.seed, "rev-parse", "HEAD")
+        self.assertNotEqual(candidate, target)
+        self.git(self.seed, "push", str(remote), "HEAD:" + target_ref)
+        fresh = dict(request["withdrawals"][optional]["readback"], observed_at=datetime.now(timezone.utc).isoformat())
+        with self.assertRaisesRegex(ValueError, "候选已进入.*目标分支"):
+            station_replan.apply(*args, {optional: fresh})
+        self.assertIn(optional, task_store.read_task(self.ws)["task_repositories"])
+
+    def test_replan_after_withdrawal_refreshes_unwritten_scope_boundary(self):
+        from workflow import station_replan
+
+        task, optional, request, _ = self.withdrawal_fixture()
+        issue, run = task["issue_key"], task["run_id"]
+        prepared = station_replan.prepare(self.ws, issue, run, request)
+        args = (self.ws, issue, run, task["_revision"], "op-withdraw-scope", prepared, "fixture:withdraw")
+        station_replan.apply(*args)
+        readback = dict(request["withdrawals"][optional]["readback"], observed_at=datetime.now(timezone.utc).isoformat())
+        station_replan.apply(*args, {optional: readback})
+        task = task_store.read_task(self.ws)
+        request = {"reason": "调整保留仓的范围", "facts": {"fix_plan": "修订保留仓"},
+                   "repositories": {}, "additions": {},
+                   "impact": {"repositories": ["tapdata/tapdata"], "items": [], "rationale": "继续当前仓"}}
+        prepared = station_replan.prepare(self.ws, issue, run, request)
+        args = (self.ws, issue, run, task["_revision"], "op-replan-after-withdrawal", prepared, "fixture:replan")
+        with mock.patch.object(task_store, "write_task", side_effect=OSError("interrupt before current")):
+            with self.assertRaises(OSError):
+                station_replan.apply(*args)
+        self.assertEqual(task, task_store.read_task(self.ws))
+        observed_during_interruption = datetime.now(timezone.utc)
+        station_replan.apply(*args)
+        updated = task_store.read_task(self.ws)
+        boundary = datetime.fromisoformat(updated["history"][-1]["ts"])
+        self.assertGreater(boundary, observed_during_interruption)
+        station_replan.apply(*args)
+        self.assertEqual(updated, task_store.read_task(self.ws))
 
     def test_replan_rejects_drift_before_revoking_authorization(self):
         from workflow import station_replan

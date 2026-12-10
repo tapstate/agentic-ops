@@ -402,7 +402,8 @@ def readiness_snapshot(station, task):
     observed = inspect(station, value)
     if not task.get("source_prepared") or not task.get("task_repositories"):
         raise ValueError("完整工程及任务分支尚未准备")
-    from workflow import station_resources
+    from workflow import task_store
+    withdrawn = task_store.withdrawn_repositories(task)
     result = {}
     for name, state in observed.items():
         path = repository_path(station, name)
@@ -411,7 +412,10 @@ def readiness_snapshot(station, task):
         entry = value["repositories"][name]
         binding = task["task_repositories"].get(name)
         if not binding:
-            if state["head"] != entry["commit_sha"] or state["branch"] != (baseline_branch(entry) or ""):
+            permitted = {baseline_branch(entry) or ""}
+            if name in withdrawn:
+                permitted.add(withdrawn[name]["binding"]["work_branch"])
+            if state["head"] != entry["commit_sha"] or state["branch"] not in permitted:
                 raise ValueError("配套仓偏离冻结基线：" + name)
             continue
         if state["branch"] != binding["work_branch"]:

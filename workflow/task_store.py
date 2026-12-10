@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from functools import wraps
 from pathlib import Path
 import fcntl
@@ -102,6 +103,29 @@ def generated_work_branch(base, task):
 def current_path(base):
     return state_path(base) / "current-task.json"
 
+def withdrawn_repositories(task):
+    """撤回状态由已提交的 replan 事件派生，后续修订保留原记录。"""
+    return {name: dict(row, decision_ref=event["decision_ref"])
+            for event in task.get("history", []) if event.get("event") == "replan"
+            for name, row in event.get("withdrawn", {}).items()}
+
+
+def active_item_dependencies(task):
+    retired = withdrawn_repositories(task)
+    return {key: names for key, names in task.get("replan", {}).get("item_dependencies", {}).items()
+            if not retired.keys() & names}
+
+
+def replan_evidence_boundary(event):
+    if event.get("evidence_boundary_pending"):
+        return None
+    if event.get("ts"):
+        return event["ts"]
+    if event.get("withdrawal_readbacks"):
+        return max((row["observed_at"] for row in event["withdrawal_readbacks"].values()), key=datetime.fromisoformat)
+    return None
+
+
 def validate_current(document):
     """校验既有持久合同，不补字段、不推进阶段，也不访问外部事实。"""
     from workflow import engineering_baseline, quality_contract
@@ -122,6 +146,11 @@ def validate_current(document):
     baseline = current["engineering_baseline"]
     if baseline["status"] == "frozen":
         engineering_baseline.validate_task_repositories(baseline, current["task_repositories"])
+        withdrawn = withdrawn_repositories(current)
+        if withdrawn:
+            if withdrawn.keys() & current["task_repositories"].keys():
+                raise ValueError("已撤回仓库不能同时登记为当前任务仓库")
+            engineering_baseline.validate_task_repositories(baseline, {name: row["binding"] for name, row in withdrawn.items()})
     elif current["task_repositories"]:
         raise ValueError("任务仓库必须引用冻结工程基线")
     return document

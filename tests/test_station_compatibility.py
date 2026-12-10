@@ -382,6 +382,37 @@ class StationCompatibilityTests(unittest.TestCase):
                 self.product_root, "new", "old", operation="rollback"
             )
 
+    def test_rollback_across_withdrawal_boundary_checks_affected_station_state(self):
+        from workflow import engineering_baseline, station_operation
+
+        previous = {"station_state_epoch": 39, "validation": "feature"}
+        current = compatibility.load_manifest(ROOT)
+        self.write_registry([str(self.station)])
+        task = self.station / ".agenticops/current-task.json"
+        original = task.read_bytes()
+        with mock.patch.object(compatibility, "manifest_at_ref", side_effect=[current, previous]):
+            self.assertEqual([], compatibility.check_upgrade(self.product_root, "new", "old", operation="rollback"))
+        request = {"prepared": {"withdrawn": {"tapdata/t-layer3-test": {}}}}
+        station_operation.save(self.station, {"schema_version": 1, "operation_id": "op-rollback-withdrawal",
+            "kind": "replan", "status": "running", "phase": "awaiting_withdrawal_readback", "steps": {},
+            "run_id": "TAP-123-00000001", "request": request,
+            "request_digest": engineering_baseline.digest(request), "expected_revision": 1})
+        operation = station_operation.path(self.station)
+        original_operation = operation.read_bytes()
+        with mock.patch.object(compatibility, "manifest_at_ref", side_effect=[current, previous]):
+            with self.assertRaisesRegex(ValueError, "撤回操作 op-rollback-withdrawal 尚未完成"):
+                compatibility.check_upgrade(self.product_root, "new", "old", operation="rollback")
+        self.assertEqual(original, task.read_bytes())
+        self.assertEqual(original_operation, operation.read_bytes())
+        with mock.patch.object(compatibility, "manifest_at_ref", side_effect=[previous, current]):
+            self.assertEqual([], compatibility.check_upgrade(self.product_root, "old", "new"))
+        with mock.patch.object(compatibility, "manifest_at_ref", side_effect=[current, current]):
+            self.assertEqual([], compatibility.check_upgrade(self.product_root, "new", "compatible", operation="rollback"))
+        registry = self.product_root / ".local/stations.json"
+        registry.write_text(json.dumps({"schema_version": 1, "stations": []}))
+        with mock.patch.object(compatibility, "manifest_at_ref", side_effect=[current, previous]):
+            self.assertEqual([], compatibility.check_upgrade(self.product_root, "new", "old", operation="rollback"))
+
     def test_runtime_requires_the_exact_product_epoch(self):
         contracts = self.product_root / "contracts"
         (contracts / "station-state-compatibility.json").write_text(

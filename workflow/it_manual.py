@@ -66,7 +66,44 @@ def linked(value, field, key):
     return isinstance(values, list) and isinstance(key, str) and key in values
 
 
-def closure_problems(model, ctx, rules, *, planning=False):
+def manual_plan_matches(plan, row, policy):
+    return (plan.get('repository') == row['repository'] and plan.get('method') == 'manual'
+            and plan.get('timing') == 'after_fix' and plan.get('expected_result') == 'PASS'
+            and plan.get('checkpoint') == policy['acceptance_checkpoint'])
+
+
+def test_readback_matches(test, plan, policy, issue_key):
+    return (jira_observation(test, policy) and test.get('key') == plan.get('case_ref')
+            and test.get('test_type') == 'Manual' and test.get('case_version') == plan.get('case_version')
+            and linked(test, 'business_issues', issue_key))
+
+
+def live_test_matches(current_tests, plan):
+    test = current_tests.get(plan['case_ref'].strip().upper(), {})
+    return (test.get('test_type') == 'Manual' and test.get('method') == 'manual'
+            and test.get('case_version') == plan['case_version'])
+
+
+def missing_definition_fields(test):
+    definitions = test.get('definition_refs')
+    if not isinstance(definitions, dict):
+        definitions = {}
+    return [field for field in ('goal', 'preconditions', 'steps', 'input_data', 'expected_result', 'cleanup')
+            if not isinstance(definitions.get(field), str) or not definitions[field].strip()]
+
+
+def latest_current_execution(item, ctx):
+    from workflow import quality
+    plan = item['plan']
+    target = plan['target_revision']
+    live = ctx['repositories'].get(plan['repository'], {}).get('live_revision')
+    if not quality.exact_commit(target) or target != live:
+        return {}
+    executions = quality.applicable_executions(plan, item['executions'], ctx)
+    return executions[-1] if executions else {}
+
+
+def closure_problems(model, ctx, rules, *, planning=False, current_tests=None):
     """Q2 只检查意图；Q4 以后核对当前 Manual 执行及 Jira 关联，集中返回缺项。"""
     from workflow import quality
     policy = config(rules)
@@ -87,24 +124,20 @@ def closure_problems(model, ctx, rules, *, planning=False):
                 errors.append(label + case['id'] + ' 缺少手动质量检查项')
                 continue
             plan = item['plan']
-            if (plan.get('repository') != row['repository'] or plan.get('method') != 'manual'
-                    or plan.get('timing') != 'after_fix' or plan.get('expected_result') != 'PASS'
-                    or plan.get('checkpoint') != policy['acceptance_checkpoint']):
+            if not manual_plan_matches(plan, row, policy):
                 errors.append(label + case['id'] + ' 必须关联本仓 Q4 修复后 Manual/PASS 检查项')
             if planning:
                 continue
+            if current_tests is not None and not live_test_matches(current_tests, plan):
+                errors.append(label + case['id'] + ' 缺少实时关联的同版本 Manual Test，重新回读 Jira 并核对本场景检查项')
             plans.append(plan)
             test_keys.add(plan.get('case_ref'))
             view = quality.item_view(item, rules, ctx)
             if not quality.item_accepted(view, outcomes=('accept',)):
                 errors.append(label + case['id'] + ' 手动验证尚无当前有效通过确认')
             decision = (view.get('decision') or {}).get('decision', {})
-            evidence = next((e for e in view['executions'] if e['id'] == decision.get('evidence_id')), {})
-            keys = ('case_ref', 'case_version', 'method', 'repository', 'target_revision')
-            if (not quality.exact_commit(plan.get('target_revision', ''))
-                    or plan.get('target_revision') != ctx['repositories'][row['repository']]['live_revision']
-                    or evidence.get('raw_result') != 'PASS'
-                    or any(evidence.get(k) != plan.get(k) for k in keys)):
+            evidence = latest_current_execution(item, ctx)
+            if evidence.get('raw_result') != 'PASS' or evidence.get('id') != decision.get('evidence_id'):
                 errors.append(label + case['id'] + ' 缺少当前代码及用例版本的手动 PASS 证据')
         if planning:
             continue
@@ -128,15 +161,10 @@ def closure_problems(model, ctx, rules, *, planning=False):
             errors.append(label + '手动用例回读遗漏、重复或与质量检查项不一致')
         for plan in plans:
             test = by_key.get(plan.get('case_ref'), {})
-            if (not jira_observation(test, policy) or test.get('test_type') != 'Manual'
-                    or test.get('case_version') != plan.get('case_version')
-                    or not linked(test, 'business_issues', ctx.get('issue_key'))):
+            if not test_readback_matches(test, plan, policy, ctx.get('issue_key')):
                 errors.append(label + str(plan.get('case_ref')) + ' 缺少有效 Manual 用例版本及原任务关联回读')
-            definition = test.get('definition_refs')
-            for field in ('goal', 'preconditions', 'steps', 'input_data', 'expected_result', 'cleanup'):
-                if (not isinstance(definition, dict) or not isinstance(definition.get(field), str)
-                        or not definition[field].strip()):
-                    errors.append(label + str(plan.get('case_ref')) + ' 用例定义缺少内容核验来源：' + field)
+            for field in missing_definition_fields(test):
+                errors.append(label + str(plan.get('case_ref')) + ' 用例定义缺少内容核验来源：' + field)
         if not jira_observation(task, policy):
             errors.append(label + '缺少兼容 Jira 任务身份、来源及时间回读')
             task = task if isinstance(task, dict) else {}
@@ -153,24 +181,42 @@ def closure_problems(model, ctx, rules, *, planning=False):
     return list(dict.fromkeys(errors))
 
 
-def summary(row, model, policy):
+def summary(row, model, policy, *, ctx, rules, current_tests):
     """只展示真实材料，不从建卡推导通过。"""
+    from workflow import quality
     from workflow.test_coverage import text
-    value = followup(model, row) or {}
+    repo = row['repository']
+    local = model.get('verification', {}).get(repo, {}).get('local')
+    value = {}
+    if ctx is not None and local and not verification.material_problems(
+            local, repo, 'local', ctx, rules, check_artifacts=False, check_dispositions=False):
+        value = followup(model, row) or {}
     task = value.get('task') or {}
+    tests = value.get('tests')
+    tests = tests if isinstance(tests, list) else []
     parts = ['自动化待补；框架依据：' + text(row.get('framework_ref', '待核验'))]
     for case in row.get('cases', []):
         item = model.get('items', {}).get(case.get('manual_item'), {})
         plan = item.get('plan', {})
-        decision = (item.get('decision') or {}).get('decision', {})
-        evidence = next((e for e in item.get('executions', []) if e['id'] == decision.get('evidence_id')), {})
+        matches = [test for test in tests if isinstance(test, dict) and test.get('key') == plan.get('case_ref')]
+        test = matches[0] if len(matches) == 1 else {}
+        evidence = {}
+        current = (ctx is not None and manual_plan_matches(plan, row, policy)
+                   and test_readback_matches(test, plan, policy, ctx.get('issue_key'))
+                   and live_test_matches(current_tests, plan)
+                   and not missing_definition_fields(test))
+        if current:
+            view = quality.item_view(item, rules, ctx)
+            latest = latest_current_execution(item, ctx)
+            decision = (view.get('decision') or {}).get('decision', {})
+            if latest and (latest['raw_result'] != 'PASS' or (
+                    quality.item_accepted(view, outcomes=('accept',)) and latest['id'] == decision.get('evidence_id'))):
+                evidence = latest
         parts.append(text('%s；手动用例 %s；版本 %s；结果 %s；证据 %s' % (
-            case['id'], plan.get('case_ref', '待关联'), plan.get('case_version', '待核验'),
-            evidence.get('raw_result', 'NOT_RUN'), evidence.get('source_ref', '待核验'))))
-        tests = value.get('tests')
-        for test in tests if isinstance(tests, list) else []:
-            if isinstance(test, dict) and test.get('key') == plan.get('case_ref') and jira_observation(test, policy):
-                parts.append('[手动用例 ' + text(test['key']) + '](' + test['url'] + ')')
+            case['id'], plan.get('case_ref', '待关联'), plan['case_version'] if current else '待核验',
+            evidence.get('raw_result', '待核验'), evidence.get('source_ref', '待核验'))))
+        if jira_observation(test, policy):
+            parts.append('[手动用例 ' + text(test['key']) + '](' + test['url'] + ')')
     if jira_observation(task, policy):
         parts.append('[Jira 兼容任务 ' + text(task['key']) + '](' + task['url'] + ')')
     else:

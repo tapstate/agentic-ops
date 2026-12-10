@@ -31,6 +31,8 @@ from workflow import project_rules, quality_contract, task_store  # noqa: E402
 from workflow.git_environment import git_environment
 from workflow.file_digest import sha256_file
 
+EVIDENCE_VERSION = 10
+
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
@@ -254,7 +256,7 @@ def git_revision(path):
 
 
 def context(base, task):
-    from workflow import ci, failures
+    from workflow import ci, failures, jira_tests
     ci_states = ci.current_states(base, task)
     repos = {}
     cleanup_artifacts = {}
@@ -284,15 +286,44 @@ def context(base, task):
             "repositories": repos,
             "missing_facts": [f["key"] for f in project_rules.missing_required(
                 project_rules.load_admission(station=base), task["task_class"], task.get("facts", {}))]}
+    state = load(base, task)
+    withdrawn = task_store.withdrawn_repositories(task)
+    if withdrawn:
+        result["withdrawn_repositories"] = sorted(withdrawn)
+        result["failures"] = {key: failure for key, failure in result["failures"].items()
+                              if failure["repository"] not in withdrawn}
+        replans = [(event, event.get("request", {}).get("impact", {}))
+                   for event in task["history"] if event.get("event") == "replan"]
+        scoped_items = {key for event, impact in replans if event.get("withdrawn")
+                        for key in set(impact.get("items", ())) | impact.get("cross_repository_checks", {}).keys()}
+        scoped_items &= result["replan_items"].keys()
+        if scoped_items:
+            result["execution_scope_revisions"] = {key: result["replan_items"][key] for key in sorted(scoped_items)}
+            boundaries = {}
+            for event, impact in replans:
+                affected = scoped_items & (set(impact.get("items", ())) | impact.get("cross_repository_checks", {}).keys())
+                if not affected:
+                    continue
+                boundary = task_store.replan_evidence_boundary(event)
+                if boundary is not None or event.get("evidence_boundary_pending"):
+                    boundaries.update(dict.fromkeys(affected, boundary))
+            if boundaries:
+                result["execution_scope_boundaries"] = boundaries
+    withdrawn_tests, status_boundaries = jira_tests.withdrawal_test_scope(base, task, state)
+    keys = sorted({key for items in withdrawn_tests.values() for key in items})
+    if keys:
+        result["withdrawn_test_keys"] = keys
+    if status_boundaries:
+        result["jira_test_status_boundaries"] = status_boundaries
 
-    dependencies = task.get("replan", {}).get("item_dependencies", {})
+    dependencies = task_store.active_item_dependencies(task)
     if dependencies:
         result["item_dependency_revisions"] = {
             key: {name: repos.get(name, {}).get("live_revision") for name in names}
             for key, names in dependencies.items()
         }
 
-    assessment = replay(load(base, task)).get("jira_assessment")
+    assessment = replay(state).get("jira_assessment")
     if assessment is not None:
         result["jira_assessment"] = assessment
     return result
@@ -338,16 +369,47 @@ def item_digest(item, rules, ctx):
     if rules.get("contract_revision", 1) >= 2:
         value.append(item["plan"]["target_revision"])
     dependencies = ctx.get("item_dependency_revisions", {}).get(item["plan"]["id"])
-    if dependencies and runtime_keys:
+    if dependencies is not None and runtime_keys:
         value.append(dependencies)
     return digest(value)
+
+
+def execution_in_scope(execution, item_id, ctx, *, received_at=None):
+    boundaries = ctx.get("execution_scope_boundaries", {})
+    version = ctx.get("execution_evidence_version", EVIDENCE_VERSION)
+    if item_id not in boundaries or version < 5:
+        return True
+    try:
+        observed = datetime.fromisoformat(execution["observed_at"])
+        effective = datetime.fromisoformat(boundaries[item_id])
+        if version < 9:
+            return effective < observed
+        executed = datetime.fromisoformat(execution.get("executed_at"))
+        return effective < executed <= observed and (received_at is None or observed <= received_at)
+    except (TypeError, ValueError):
+        return False
 
 
 def applicable_executions(plan, executions, ctx):
     keys = ("case_ref", "case_version", "method", "repository", "target_revision")
     dependencies = ctx.get("item_dependency_revisions", {}).get(plan["id"])
+    scope = ctx.get("execution_scope_revisions", {}).get(plan["id"])
+    version = ctx.get("execution_evidence_version", EVIDENCE_VERSION)
+    if version >= 10 and scope is not None and dependencies is None:
+        dependencies = {}
+    withdrawn = set(ctx.get("withdrawn_repositories", ())) if version >= 10 else set()
+    default_dependencies = None if version == 1 else {}
     return [entry for entry in executions if all(entry[k] == plan[k] for k in keys)
-            and (not dependencies or entry.get("dependency_revisions") == dependencies)]
+            and not withdrawn.intersection(entry.get("dependency_revisions", {}))
+            and (dependencies is None or entry.get("dependency_revisions", default_dependencies) == dependencies)
+            and (scope is None or (entry.get("scope_revision") == scope
+                                   and execution_in_scope(entry, plan["id"], ctx)))]
+
+
+def evidence_context_facts(ctx):
+    """重放版本选择渲染与证据规则，本身不改变原有事实摘要。"""
+    return {key: value for key, value in ctx.items()
+            if key not in ("execution_evidence_version", "execution_scope_boundaries", "jira_test_status_boundaries")}
 
 
 def is_valid(record, expected):
@@ -358,12 +420,19 @@ def item_view(item, rules, ctx):
     pd, ed = plan_digest(item, rules, ctx), item_digest(item, rules, ctx)
     selected = is_valid(item["selection"], pd)
     decided = selected and is_valid(item["decision"], ed)
+    version = ctx.get("execution_evidence_version", EVIDENCE_VERSION)
+    check_scope = (version >= 5 and item["plan"]["id"] in ctx.get("execution_scope_boundaries", {})
+                   or version >= 10 and ctx.get("withdrawn_repositories"))
+    if decided and item["decision"]["decision"]["outcome"] == "accept" and check_scope:
+        accepted = item["decision"]["decision"].get("evidence_id")
+        decided = any(row["id"] == accepted for row in applicable_executions(item["plan"], item["executions"], ctx))
     from workflow import jira_tests
     result = {"plan": item["plan"], "plan_digest": pd, "digest": ed, "selected": selected,
               "decision_valid": decided, "decision": item["decision"], "executions": item["executions"]}
     assessment = jira_tests.item_assessment(item["plan"], rules, ctx)
     dependencies = ctx.get("item_dependency_revisions", {}).get(item["plan"]["id"])
-    if assessment is not None and not dependencies:
+    independent = dependencies is None or (dependencies == {} and ctx.get("execution_evidence_version", 4) >= 4)
+    if assessment is not None and independent:
         result["jira_status"] = assessment
         result["evidence_gap"] = "本地历史报告不证明当前代码；Jira 状态接纳不新增或改写执行事实。"
     return result
@@ -522,13 +591,16 @@ def checkpoint_view(model, checkpoint, rules, ctx, checking_automatic=False, *, 
         if checkpoint == rules["selection_checkpoint"]:
             problems += plan_problems(model, rules, ctx)
     snapshot = {"checkpoint": checkpoint, "items": views, "due": list(due),
-                "not_due": [k for k in views if k not in due], "context": ctx, "rules": rules}
+                "not_due": [k for k in views if k not in due], "context": evidence_context_facts(ctx), "rules": rules}
     if rules.get("contract_revision", 1) >= 2:
-        scoped = copy.deepcopy(ctx)
+        scoped = copy.deepcopy(snapshot["context"])
         scoped.pop("failures", None)
         scoped.pop("cleanup_artifacts", None)
         scoped.pop("replan_items", None)
         scoped.pop("jira_assessment", None)
+        if ctx.get("execution_evidence_version", 8) >= 8 and index <= ids.index(rules["selection_checkpoint"]):
+            scoped.pop("execution_scope_revisions", None)
+            scoped.pop("withdrawn_test_keys", None)
         fact_keys = rules["intake_fact_keys"] + (rules.get("plan_fact_keys", []) if index else [])
         scoped["facts"] = {k: v for k, v in ctx["facts"].items() if k in fact_keys}
         for repo in scoped["repositories"].values():
@@ -658,12 +730,23 @@ def check_decision(decision):
             raise ValueError("deadline 必须带时区且晚于确认时间；延期必须提供 deadline") from error
 
 
-def reduce(model, command, rules, ctx, *, historical=False):
+def remove_withdrawn_materials(model, ctx):
+    """只对当前上下文的聚合生效，事件及回执按原上下文重放。"""
+    withdrawn = set(ctx.get("withdrawn_repositories", ()))
+    if withdrawn:
+        model["items"] = {key: item for key, item in model["items"].items()
+                          if item["plan"]["repository"] not in withdrawn}
+        for name in withdrawn:
+            model.get("verification", {}).pop(name, None)
+
+
+def reduce(model, command, rules, ctx, *, historical=False, received_at=None):
     """确定性归约；重放时使用当时规则和上下文，不重新解释旧决定。"""
     action, p = command["action"], command["payload"]
+    remove_withdrawn_materials(model, ctx)
     if action == "jira_status":
         from workflow import jira_tests
-        model["jira_assessment"] = jira_tests.snapshot_assessment(p["snapshot"], rules, ctx)
+        model["jira_assessment"] = jira_tests.snapshot_assessment(p["snapshot"], rules, ctx, received_at=received_at)
     elif action == "verification":
         from workflow import verification
         verification.record(model, p, ctx, rules)
@@ -712,6 +795,9 @@ def reduce(model, command, rules, ctx, *, historical=False):
                 revision = execution["target_revision"]
                 if not exact_commit(revision) and not (exact_worktree(revision) and execution["origin"] in worktree_origins(method)):
                     raise ValueError("执行证据必须绑定完整提交 SHA；仅本地自动验证可使用精确 worktree 指纹，不接受分支名或短 SHA")
+            scope = ctx.get("execution_scope_revisions", {}).get(p["item_id"])
+            if scope is not None and execution_in_scope(execution, p["item_id"], ctx, received_at=received_at):
+                execution = dict(execution, scope_revision=scope)
             item["executions"].append(execution)
         else:
             if p["digest"] != item_digest(item, rules, ctx):
@@ -773,10 +859,16 @@ def reduce(model, command, rules, ctx, *, historical=False):
         quality_write.reduce(model, command, rules, ctx, check_artifacts=not historical)
 
 
-def replay(state):
+def replay(state, ctx=None):
     model = {"items": {}, "checkpoints": {}, "publications": {}}
     for event in state["events"]:
-        reduce(model, event["command"], event["rules"], event["context"], historical=True)
+        event_context = event["context"]
+        if "execution_evidence_version" not in event_context:
+            event_context = dict(event_context, execution_evidence_version=1)
+        received_at = datetime.fromisoformat(event["at"]) if event_context["execution_evidence_version"] >= 9 else None
+        reduce(model, event["command"], event["rules"], event_context, historical=True, received_at=received_at)
+    if ctx is not None:
+        remove_withdrawn_materials(model, ctx)
     return model
 
 
@@ -784,8 +876,8 @@ def report(state, rules, ctx, *, base, task):
     """当前报告必须绑定工位；历史归约不能冒充实时准入报告。"""
     if base is None or task is None or (ctx['run_id'], ctx['issue_key']) != (task['run_id'], task['issue_key']):
         raise ValueError('当前质量报告必须绑定工位与任务')
-    model = replay(state)
-    from workflow.quality_write import snapshot, checkpoint_body
+    model = replay(state, ctx)
+    from workflow.quality_write import snapshot, checkpoint_body, publication_decision_snapshot
     publications = {key: dict(record, snapshot_current=record["snapshot"] == snapshot(model, rules, ctx, record.get("checkpoint")))
                     for key, record in model["publications"].items()}
     checkpoints = {c["id"]: checkpoint_view(model, c["id"], rules, ctx) for c in rules["checkpoints"]}
@@ -799,20 +891,28 @@ def report(state, rules, ctx, *, base, task):
         selection['outcome'] = checkpoint_outcome(selection)
     for cp, view in checkpoints.items():
         resolution = model.get("publication_decisions", {}).get(cp, {})
-        view["publication_snapshot"] = snapshot(model, rules, ctx, cp)
-        view["publication_resolved"] = bool(view["reviewed"] and resolution.get("snapshot") == view["publication_snapshot"])
-        view["publication_resolution"] = resolution if view["publication_resolved"] else None
-        view["published"] = view['reviewed'] and any(r.get("checkpoint") == cp and r["snapshot_current"] and r["status"] == "verified"
-                                for r in publications.values())
         if view["reviewed"]:
             view["publication_body"] = checkpoint_body(model, cp, rules, ctx)
-    return {"issue_key": state["issue_key"], "run_id": state["run_id"], "revision": state["revision"],
+        view["publication_snapshot"] = publication_decision_snapshot(view, view.get("publication_body"), ctx)
+        resolved_snapshot = (model.get("_publication_material_snapshots", {}).get(cp)
+                             if ctx.get("execution_evidence_version", 7) >= 7 else resolution.get("snapshot"))
+        view["publication_resolved"] = bool(view["reviewed"] and resolved_snapshot == view["publication_snapshot"])
+        view["publication_resolution"] = resolution if view["publication_resolved"] else None
+        for record in publications.values():
+            if record.get("checkpoint") == cp and record["snapshot_current"]:
+                record["snapshot_current"] = record["body"] == view.get("publication_body")
+        view["published"] = view["reviewed"] and any(r.get("checkpoint") == cp and r["snapshot_current"] and r["status"] == "verified"
+                                                     for r in publications.values())
+    result = {"issue_key": state["issue_key"], "run_id": state["run_id"], "revision": state["revision"],
             "context": ctx, "methods": rules["methods"],
             "items": {k: item_view(v, rules, ctx) for k, v in model["items"].items()},
             "checkpoints": checkpoints,
             "publications": publications,
             "verification": model.get("verification", {}),
             "boundary": "处置完成不等于测试全通过；本地确认来源由调用者提交，不能认证操作者身份。Jira 状态需外部回读。"}
+    if ctx.get("withdrawn_repositories"):
+        result["withdrawn_repositories"] = ctx["withdrawn_repositories"]
+    return result
 
 
 def review_packet(base, task, jira_snapshot):
@@ -906,7 +1006,7 @@ def apply(base, issue, run_id, revision, command):
                     raise ValueError("接管摘要与已核验的标记、登录用户或仓库分支不一致；重新生成并确认")
             elif "takeover_snapshot" in command["payload"]:
                 raise ValueError("takeover_snapshot 仅用于当前 run 的接管摘要")
-        model = replay(state)
+        model = replay(state, ctx)
         action, payload = command['action'], command['payload']
         bound_checkpoint = payload.get('checkpoint') if action in ('checkpoint', 'draft') else None
         if action in ('confirm', 'prepare_write'):
@@ -920,12 +1020,14 @@ def apply(base, issue, run_id, revision, command):
             body = model['publications'][payload['id']]['body']
             if project_rules.scan_sensitive(project_rules.load_admission(station=base), body):
                 raise ValueError('对外正文含敏感内容；未生成发送意图，正文已隐藏')
-        reduce(model, command, rules, ctx)
+        received_at = datetime.now(timezone.utc)
+        event_context = dict(ctx, execution_evidence_version=EVIDENCE_VERSION)
+        reduce(model, command, rules, event_context, received_at=received_at)
         if command["action"] == "verification":
             from workflow import verification
             verification.verify_artifacts(command["payload"])
-        event = {"at": datetime.now(timezone.utc).isoformat(), "command": copy.deepcopy(command),
-                 "rules": rules, "context": ctx}
+        event = {"at": received_at.isoformat(), "command": copy.deepcopy(command),
+                 "rules": rules, "context": event_context}
         scanned = copy.deepcopy(event)
         if command["action"] == "verification":
             # 已核验的本地 Jar 路径是私有恢复元数据，不进入 Jira 摘要。

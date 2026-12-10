@@ -492,6 +492,242 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(before["items"]["case-a"]["executions"], after["items"]["case-a"]["executions"])
         self.assertEqual(history, quality.state_path(self.base, self.task).read_bytes())
 
+    def test_intake_confirmation_ignores_later_withdrawal_evidence_scope(self):
+        current_context = quality.context
+        scope = {"execution_scope_revisions": {"case-a": "scope-one"}, "withdrawn_test_keys": ["TAP-T1"]}
+
+        def context(base, task):
+            return dict(current_context(base, task), **scope)
+
+        with mock.patch.object(quality, "context", side_effect=context):
+            self.checkpoint("q1-intake")
+            before = self.view()["checkpoints"]["q1-intake"]
+            self.assertTrue(before["reviewed"])
+            scope["execution_scope_revisions"] = {"case-a": "scope-two"}
+            scope["withdrawn_test_keys"] = []
+            after = self.view()["checkpoints"]["q1-intake"]
+        self.assertTrue(after["reviewed"])
+        self.assertEqual(before["publication_snapshot"], after["publication_snapshot"])
+
+    def test_withdrawn_quality_history_does_not_block_or_satisfy_active_checkpoints(self):
+        from workflow import quality_write, source_sync
+        main, optional = "tapdata/tapdata", "tapdata/tapdata-manager"
+        revision, old_optional = "a" * 40, "b" * 40
+        live = {main: revision, optional: old_optional}
+        revisions = mock.patch.object(quality, "git_revision", side_effect=lambda path: live["/".join(path.parts[-2:])])
+        revisions.start()
+        self.addCleanup(revisions.stop)
+        self.task["source_prepared"] = True
+        self.task["replan"] = {"item_dependencies": {"case-a": [main, optional]}}
+        self.save_task()
+        rules_path = self.product / "projects/tapdata/quality.json"
+        rules = json.loads(rules_path.read_text())
+        checkpoints = ["q3-draft", "q4-acceptance", "q5-review", "q6-delivery"]
+        rules["verification_checkpoints"] = {cp: ["source_sync"] for cp in checkpoints}
+        rules_path.write_text(json.dumps(rules))
+        self.plan(repo=main); self.plan("case-b", repo=optional)
+        self.select()
+        self.execute(execution_id="historical-independent", dependency_revisions={})
+        self.execute(dependency_revisions=dict(live))
+        local = {"kind": "local", "repository": main, "target_revision": revision,
+                 "source_ref": "fixture:old-combination-report", "analysis_ref": "fixture:diff",
+                 "case_review_ref": "fixture:assertion", "case_version": "test-v1",
+                 "dependency_analysis_ref": "fixture:no-jars", "required_scope": ["old combination"],
+                 "results": [{"scope": "old combination", "result": "PASS", "report_ref": "fixture:old-combination-report",
+                              "tests": 1, "failures": 0, "errors": 0, "skipped": 0}]}
+        self.apply("verification", local)
+        for name in (main, optional):
+            candidate = live[name]
+            fake_sync = {"task_revision": candidate, "base_revision": revision,
+                         "work_branch": "fix/fixture", "contains_source": True}
+            with mock.patch.object(source_sync, "impact", return_value=fake_sync):
+                self.apply("verification", {"kind": "source_sync", "repository": name, "target_revision": candidate,
+                    "source_ref": "fixture:source", "source_branch": "develop", "source_revision": revision,
+                    "before_merge_revision": candidate, "impact_analysis_ref": "fixture:analysis", "observed_at": proof()["at"],
+                    "sync": fake_sync})
+        live[optional] = revision
+        before = self.view()
+        for cp in checkpoints:
+            self.assertTrue(any(optional in problem and "source_sync" in problem for problem in before["checkpoints"][cp]["problems"]))
+        history = quality.state_path(self.base, self.task).read_bytes()
+        current = task_store.read_task(self.base)
+        current.pop("repositories")
+        binding = current["task_repositories"].pop(optional)
+        current["history"].append({"event": "replan", "decision_ref": "fixture:withdraw",
+                                   "ts": proof()["at"],
+                                   "request": {"impact": {"cross_repository_checks": {"case-a": []}}},
+                                   "withdrawn": {optional: {"binding": binding, "pull_requests": []}}})
+        current["replan"] = {"item_dependencies": {"case-a": []}, "item_revisions": {"case-a": "withdrawal"}}
+        current["facts"]["fix_plan"]["test_links"] = current["facts"]["fix_plan"]["test_links"][:1]
+        task_store.write_task(self.base, current)
+        self.task = task_store.read_task(self.base)
+        view = self.view()
+        self.assertEqual([optional], view["withdrawn_repositories"])
+        self.assertEqual({"case-a"}, set(view["items"]))
+        self.assertEqual({main}, set(view["verification"]))
+        for cp in checkpoints:
+            self.assertFalse(any("source_sync" in problem for problem in view["checkpoints"][cp]["problems"]))
+        self.assertEqual(history, quality.state_path(self.base, self.task).read_bytes())
+        self.select()
+        self.checkpoint("q1-intake"); self.checkpoint("q2-plan")
+        self.execute(execution_id="reimported-prior-pass", observed_at="2026-01-01T00:00:00+00:00")
+        with self.assertRaisesRegex(ValueError, "无当前提交上的首轮执行证据"):
+            self.automatic_checkpoint()
+        with self.assertRaisesRegex(ValueError, "最后一次执行"):
+            self.decide(evidence_id="historical-independent")
+        self.execute(execution_id="independent", executed_at=proof()["at"])
+        self.assertTrue(self.automatic_checkpoint()["checkpoints"]["q3-draft"]["reviewed"])
+        self.execute(execution_id="explicit-independent", dependency_revisions={}, executed_at=proof()["at"])
+        self.execute(execution_id="stale-combination", result="FAIL", kind="assertion",
+                     dependency_revisions={main: revision, optional: old_optional}, executed_at=proof()["at"])
+        cp = "q3-draft"
+        body = self.automatic_checkpoint()["checkpoints"][cp]["publication_body"]
+        self.assertIn("fixture:report/explicit-independent", body)
+        self.assertNotIn("fixture:report/stale-combination", body)
+
+        quality_rules = quality.config(self.base, self.task)
+        summary = evidence.build_summary(self.task, None, [], [], task.admission(self.base),
+                                         quality_report=self.view(), quality_rules=quality_rules)
+        self.assertIn("验证材料已失效", summary)
+        self.assertNotIn("fixture:old-combination-report", summary)
+        self.assertIn("fixture:report/explicit-independent", summary)
+        self.assertNotIn("fixture:report/stale-combination", summary)
+        details = quality_write.jira_field_body(self.base, self.task, "fix_details")
+        self.assertIn("fixture:report/explicit-independent", details)
+        self.assertNotIn("fixture:report/stale-combination", details)
+        self.assertIn("已有验证 local：待核验或已失效", details)
+        self.assertNotIn("fixture:old-combination-report", details)
+
+        current_local = dict(local, source_ref="fixture:current-local", required_scope=["current"],
+            results=[dict(local["results"][0], scope="current", result="FAIL", failures=1,
+                          report_ref="fixture:current-local")])
+        self.apply("verification", current_local)
+        summary = evidence.build_summary(self.task, None, [], [], task.admission(self.base),
+                                         quality_report=self.view(), quality_rules=quality_rules)
+        self.assertIn("范围 current：FAIL", summary)
+        self.assertIn("fixture:current-local", summary)
+        details = quality_write.jira_field_body(self.base, self.task, "fix_details")
+        self.assertIn("范围：current；原始结果：FAIL", details)
+        self.assertIn("fixture:current-local", details)
+
+        state = quality.load(self.base, self.task)
+        rules, ctx = quality.config(self.base, self.task), quality.context(self.base, self.task)
+        legacy = quality_write.checkpoint_body(quality.replay(state, ctx), cp, rules,
+                                               dict(ctx, execution_evidence_version=1))
+        self.assertIn("fixture:report/stale-combination", legacy)
+        state["events"].append({"at": proof()["at"], "rules": rules, "context": ctx,
+                                "command": {"action": "draft", "payload": {"id": "legacy", "checkpoint": cp, "body": legacy}}})
+        state["revision"] += 1
+        task_store._write_json_atomic(quality.state_path(self.base, self.task), state)
+        old_draft = self.view()["publications"]["legacy"]
+        self.assertEqual(legacy, old_draft["body"])
+        self.assertFalse(old_draft["snapshot_current"])
+        with self.assertRaisesRegex(ValueError, "草稿正文与当前检查点执行证据不符"):
+            self.apply("confirm", {"id": "legacy", "digest": old_draft["digest"], "proof": proof()})
+        self.apply("draft", {"id": "legacy", "checkpoint": cp, "body": body})
+        self.assertEqual(body, quality.replay(quality.load(self.base, self.task))["publications"]["legacy"]["body"])
+        self.decide(evidence_id="explicit-independent")
+        for cp in checkpoints[1:]:
+            self.assertTrue(self.checkpoint(cp)["checkpoints"][cp]["reviewed"])
+
+    def test_replacement_item_can_use_id_of_withdrawn_repository_check(self):
+        main, optional = "tapdata/tapdata", "tapdata/tapdata-manager"
+        revision = "a" * 40
+        revisions = mock.patch.object(quality, "git_revision", return_value=revision)
+        revisions.start()
+        self.addCleanup(revisions.stop)
+        self.task["source_prepared"] = True
+        self.task["replan"] = {"item_dependencies": {"case-a": [main, optional]}}
+        self.save_task()
+        retired_plan = self.plan(repo=optional)
+        self.execute(dependency_revisions={main: revision, optional: revision})
+        history = quality.load(self.base, self.task)["events"]
+        current = task_store.read_task(self.base)
+        current.pop("repositories")
+        binding = current["task_repositories"].pop(optional)
+        current["history"].append({"event": "replan", "decision_ref": "fixture:withdraw",
+            "request": {"impact": {"items": ["case-a"]}},
+            "withdrawn": {optional: {"binding": binding, "pull_requests": []}}})
+        # 旧候选生成的撤回状态仍含退休检查项的跨仓依赖。
+        current["replan"]["item_revisions"] = {"case-a": "withdrawal"}
+        task_store.write_task(self.base, current)
+        self.task = task_store.read_task(self.base)
+        self.apply("item", {"plan": dict(retired_plan, repository=main), "reason": "改由当前仓独立验证"})
+        self.select()
+        self.checkpoint("q1-intake"); self.checkpoint("q2-plan")
+        self.execute(execution_id="replacement")
+        self.assertTrue(self.automatic_checkpoint()["checkpoints"]["q3-draft"]["reviewed"])
+        self.decide(evidence_id="replacement")
+        self.assertTrue(self.checkpoint("q4-acceptance")["checkpoints"]["q4-acceptance"]["reviewed"])
+        self.assertEqual(history, quality.load(self.base, self.task)["events"][:len(history)])
+
+    def test_withdrawal_updates_scope_of_impacted_independent_item(self):
+        from workflow.quality_write import jira_field_body
+
+        optional = "tapdata/tapdata-manager"
+        self.plan()
+        self.select()
+        original = self.execute(execution_id="before-withdrawal")["items"]["case-a"]["executions"][-1]
+        self.decide(evidence_id="before-withdrawal")
+        self.assertIn("检查项处置：accept；确认有效", jira_field_body(self.base, self.task, "fix_details"))
+        current = task_store.read_task(self.base)
+        current.pop("repositories")
+        binding = current["task_repositories"].pop(optional)
+        current["history"].append({"event": "replan", "decision_ref": "fixture:withdraw", "ts": proof()["at"],
+            "request": {"impact": {"items": ["case-a"]}},
+            "withdrawn": {optional: {"binding": binding, "pull_requests": []}}})
+        current["replan"] = {"item_revisions": {"case-a": "new-independent-scope"}}
+        task_store.write_task(self.base, current)
+        self.task = task_store.read_task(self.base)
+        details = jira_field_body(self.base, self.task, "fix_details")
+        self.assertIn("检查项处置：待核验；历史确认已失效", details)
+        self.assertNotIn("检查项处置：accept", details)
+        self.assertNotIn(original["source_ref"], details)
+        self.select()
+        self.checkpoint("q1-intake")
+        self.checkpoint("q2-plan")
+        self.execute(execution_id="reread-old-pass", source_ref=original["source_ref"])
+        with self.assertRaisesRegex(ValueError, "无当前提交上的首轮执行证据"):
+            self.automatic_checkpoint()
+        self.execute(execution_id="known-old-pass", source_ref=original["source_ref"], executed_at=original["observed_at"])
+        future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        self.execute(execution_id="future-pass", executed_at=future, observed_at=future)
+        history = self.view()["items"]["case-a"]["executions"]
+        self.assertFalse(any("scope_revision" in row for row in history))
+        self.execute(execution_id="still-depends-on-withdrawn", executed_at=proof()["at"],
+                     dependency_revisions={optional: "b" * 40})
+        with self.assertRaisesRegex(ValueError, "无当前提交上的首轮执行证据"):
+            self.automatic_checkpoint()
+        self.execute(execution_id="after-withdrawal", executed_at=proof()["at"])
+        self.assertTrue(self.automatic_checkpoint()["checkpoints"]["q3-draft"]["reviewed"])
+        self.decide(evidence_id="after-withdrawal")
+        self.assertTrue(self.checkpoint("q4-acceptance")["checkpoints"]["q4-acceptance"]["reviewed"])
+
+    def test_withdrawn_execution_does_not_trigger_fix_details_collection(self):
+        from workflow import jira_collect
+
+        optional = "tapdata/tapdata-manager"
+        plan = self.plan(repo=optional)
+        self.execute()
+        retained = dict(plan, id="current-case", repository="tapdata/tapdata")
+        self.apply("item", {"plan": retained, "reason": "保留仓原有检查"})
+        self.execute(key=retained["id"], execution_id="before-withdrawal")
+        _, spec = jira_collect.config(self.base, self.task)
+        field = spec["fields"]["fix_details"]["jira_id"]
+        self.assertIn(field, {row.get("field") for row in jira_collect.field_sync_actions(self.base, self.task)})
+        current = task_store.read_task(self.base)
+        current.pop("repositories")
+        binding = current["task_repositories"].pop(optional)
+        current["history"].append({"event": "replan", "decision_ref": "fixture:withdraw", "ts": proof()["at"],
+            "request": {"impact": {"items": [retained["id"]]}},
+            "withdrawn": {optional: {"binding": binding, "pull_requests": []}}})
+        current["replan"] = {"item_revisions": {retained["id"]: "withdrawal"}}
+        task_store.write_task(self.base, current)
+        self.task = task_store.read_task(self.base)
+        self.assertNotIn(field, {row.get("field") for row in jira_collect.field_sync_actions(self.base, self.task)})
+        self.execute(key=retained["id"], executed_at=proof()["at"])
+        self.assertIn(field, {row.get("field") for row in jira_collect.field_sync_actions(self.base, self.task)})
+
     def test_validate_cli_is_station_independent_and_reports_safe_field_details(self):
         self.plan()
         self.execute(result="NOT_RUN")
@@ -1623,6 +1859,9 @@ class QualityTests(unittest.TestCase):
             self.apply("receipt", {"id": "summary", "operation_id": original["operation_id"], "result": "deferred", "reason": "猜测失败"})
 
     def test_checkpoint_comment_uses_applicable_execution(self):
+        from workflow import station_replan
+
+        self.assertIsNone(station_replan.rollback_problem(self.base, self.product))
         self.plan(); self.select()
         self.execute(execution_id="current-pass")
         self.execute(execution_id="historical-fail", result="FAIL", kind="assertion", target_revision="b" * 40)
@@ -1637,6 +1876,33 @@ class QualityTests(unittest.TestCase):
             self.assertNotIn("结果：FAIL", body)
         self.checkpoint("q2-plan")
         self.assertNotIn("结果：", self.view()["checkpoints"]["q2-plan"]["publication_body"])
+        checkpoint = "q4-acceptance"
+        self.apply("draft", {"id": "current-acceptance", "checkpoint": checkpoint,
+                             "body": self.view()["checkpoints"][checkpoint]["publication_body"]})
+        self.assertIn("新版质量证据", station_replan.rollback_problem(self.base, self.product))
+
+    def test_rollback_rejects_new_checkpoint_without_withdrawal_or_draft(self):
+        from workflow import station_replan
+
+        self.assertIsNone(station_replan.rollback_problem(self.base, self.product))
+        self.checkpoint("q1-intake")
+        self.assertIn("新版质量证据", station_replan.rollback_problem(self.base, self.product) or "")
+
+    def test_rollback_rejects_new_execution_time_without_withdrawal(self):
+        from workflow import station_replan
+
+        self.plan()
+        self.execute()
+        self.assertIsNone(station_replan.rollback_problem(self.base, self.product))
+        self.execute(execution_id="with-time", executed_at=proof()["at"])
+        self.assertIn("实际执行时间", station_replan.rollback_problem(self.base, self.product) or "")
+
+    def test_rollback_rejects_new_unscoped_comment_draft(self):
+        from workflow import station_replan
+
+        self.assertIsNone(station_replan.rollback_problem(self.base, self.product))
+        self.apply("draft", {"id": "summary", "body": "精确的 Jira 总结草稿"})
+        self.assertIn("draft 记录使用了新版质量证据", station_replan.rollback_problem(self.base, self.product) or "")
 
     def test_checkpoint_comment_preserves_checkpoint_handoff(self):
         deadline = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
@@ -2123,6 +2389,163 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(pr_ready.linked_test_confirmation_problems(self.base, self.task, rules, tests), [])
         self.assertEqual(pr_ready.quality_problems(self.base, self.task, rules, snapshot), [])
 
+    def test_only_withdrawn_linked_test_is_removed_from_live_acceptance(self):
+        from workflow import jira_status, jira_tests
+        self.taptest_plan()
+        optional = "tapdata/tapdata-manager"
+        retired = self.plan("optional-case", method="manual", repo=optional)
+        self.apply("item", {"plan": dict(retired, case_ref="TAP-T2"), "reason": "独立测试验收"})
+        current = task_store.read_task(self.base)
+        current.pop("repositories")
+        binding = current["task_repositories"].pop(optional)
+        current["history"].append({"event": "replan", "decision_ref": "fixture:withdraw",
+                                   "withdrawn": {optional: {"binding": binding, "pull_requests": []}}})
+        current["facts"]["fix_plan"]["test_links"] = current["facts"]["fix_plan"]["test_links"][:1]
+        task_store.write_task(self.base, current)
+        self.task = task_store.read_task(self.base)
+        self.select(); self.checkpoint("q1-intake"); self.checkpoint("q2-plan")
+        snapshot = self.taptest_snapshot()
+        links = snapshot["issue"]["fields"]["issuelinks"]
+        retired_link = copy.deepcopy(links[0])
+        retired_link["outwardIssue"]["key"] = "TAP-T2"
+        links.append(retired_link)
+        # 已撤回仓的关联 Test 无需重新读取 Details。
+        self.apply("jira_status", {"snapshot": snapshot})
+        self.automatic_checkpoint()
+        rules = quality.config(self.base, self.task)
+        self.assertTrue(jira_status.tests_passed_ready(self.base, self.task, snapshot)[0])
+        self.assertEqual([], pr_ready.quality_problems(self.base, self.task, rules, snapshot))
+        archived_keys = jira_tests.withdrawn_test_ownership(self.base, self.task)[optional]
+        self.assertEqual(["TAP-T2"], archived_keys)
+        restored = dict(self.task, run_id="TAP-123-00000002", history=[])
+        archived = {"disposition": "withdrawn", "jira_test_keys": archived_keys,
+                    "baseline_sha": restored["engineering_baseline"]["repositories"][optional]["commit_sha"]}
+        restored["facts"] = dict(restored["facts"], handoff_resume={"repositories": {optional: archived}})
+        problems, tests, _ = jira_tests.acceptance_tests(self.base, restored, snapshot, rules)
+        self.assertEqual([], problems)
+        self.assertEqual(["TAP-T1"], [test["key"] for test in tests])
+        self.assertEqual(["TAP-T2"], quality.context(self.base, restored)["withdrawn_test_keys"])
+        # 新 run 明确登记该仓时，历史撤回不能继续过滤它的用例。
+        active_again = dict(restored, task_repositories=dict(restored["task_repositories"], **{optional: binding}))
+        problems, _, _ = jira_tests.acceptance_tests(self.base, active_again, snapshot, rules)
+        self.assertTrue(any("TAP-T2" in problem for problem in problems))
+        links.pop(0)
+        self.assertEqual([], jira_tests.acceptance_tests(self.base, self.task, snapshot, rules)[1])
+        self.assertFalse(jira_status.tests_passed_ready(self.base, self.task, snapshot)[0])
+        shared = dict(retired, id="shared-case", repository="tapdata/tapdata", case_ref="TAP-T2")
+        self.apply("item", {"plan": shared, "reason": "主仓也需要此用例"})
+        snapshot["linked_test_details"].append(dict(snapshot["linked_test_details"][0], key="TAP-T2", test_type="Manual"))
+        problems, tests, _ = jira_tests.acceptance_tests(self.base, self.task, snapshot, rules)
+        self.assertEqual([], problems)
+        self.assertEqual(["TAP-T2"], [test["key"] for test in tests])
+
+    def test_joint_linked_test_remains_in_scope_when_execution_repository_is_withdrawn(self):
+        from workflow import jira_tests
+
+        main, optional = "tapdata/tapdata", "tapdata/tapdata-manager"
+        joint = self.plan("joint-case", method="manual", repo=optional)
+        self.apply("item", {"plan": dict(joint, case_ref="TAP-T1"), "reason": "配套仓执行双仓验收"})
+        current = task_store.read_task(self.base)
+        current.pop("repositories")
+        current["history"].append({"event": "replan", "decision_ref": "fixture:joint",
+            "jira_test_coverage": {"TAP-T1": [main, optional]},
+            "request": {"impact": {"items": ["joint-case"], "cross_repository_checks": {"joint-case": [main, optional]}}}})
+        binding = current["task_repositories"].pop(optional)
+        current["history"].append({"event": "replan", "decision_ref": "fixture:withdraw",
+            "ts": proof()["at"], "withdrawn": {optional: {"binding": binding, "pull_requests": []}}})
+        task_store.write_task(self.base, current)
+        self.task = task_store.read_task(self.base)
+        rules = quality.config(self.base, self.task)
+        snapshot = self.taptest_snapshot()
+        snapshot["linked_test_details"][0]["test_type"] = "Manual"
+        self.assertEqual({}, jira_tests.withdrawn_test_ownership(self.base, self.task))
+        problems, tests, _ = jira_tests.acceptance_tests(self.base, self.task, snapshot, rules)
+        self.assertEqual([], problems)
+        self.assertEqual(["TAP-T1"], [row["key"] for row in tests])
+        self.assertTrue(jira_tests.confirmation_problems(self.view(), tests, rules))
+        status = self.taptest_snapshot()
+        stale = dict(status, observed_at="2026-01-01T00:00:00+00:00")
+        problems, _, _ = jira_tests.acceptance_tests(self.base, self.task, stale, rules)
+        self.assertTrue(any("TAP-T1" in problem and "撤回后" in problem for problem in problems), problems)
+        self.assertEqual([], jira_tests.acceptance_tests(self.base, self.task, status, rules)[0])
+
+    def test_retained_shared_taptest_requires_readback_after_other_repository_withdraws(self):
+        from workflow import jira_tests
+
+        optional = "tapdata/tapdata-manager"
+        self.taptest_plan()
+        other = self.plan("optional-case", method="taptest", repo=optional)
+        self.apply("item", {"plan": dict(other, case_ref="TAP-T1"), "reason": "配套仓共用同一 Jira Test"})
+        self.apply("jira_status", {"snapshot": self.taptest_snapshot()})
+        current = task_store.read_task(self.base)
+        current.pop("repositories")
+        binding = current["task_repositories"].pop(optional)
+        current["history"].append({"event": "replan", "decision_ref": "fixture:withdraw", "ts": proof()["at"],
+            "request": {"impact": {"items": ["optional-case"]}},
+            "withdrawn": {optional: {"binding": binding, "pull_requests": []}}})
+        current["facts"]["fix_plan"]["test_links"] = current["facts"]["fix_plan"]["test_links"][:1]
+        task_store.write_task(self.base, current)
+        self.task = task_store.read_task(self.base)
+        self.select()
+        self.checkpoint("q1-intake")
+        self.checkpoint("q2-plan")
+        self.assertFalse(self.view()["items"]["case-a"]["jira_status"]["passed"])
+        with self.assertRaisesRegex(ValueError, "Jira 通过状态回读"):
+            self.automatic_checkpoint()
+        future = dict(self.taptest_snapshot(), observed_at=(datetime.now(timezone.utc) + timedelta(days=1)).isoformat())
+        rules = quality.config(self.base, self.task)
+        problems, _, _ = jira_tests.acceptance_tests(self.base, self.task, future, rules)
+        self.assertTrue(any("TAP-T1" in problem and "撤回后" in problem for problem in problems), problems)
+        with self.assertRaisesRegex(ValueError, "晚于接收时间"):
+            self.apply("jira_status", {"snapshot": future})
+        self.apply("jira_status", {"snapshot": self.taptest_snapshot()})
+        checkpoints = self.automatic_checkpoint()["checkpoints"]
+        self.assertTrue(checkpoints["q3-draft"]["reviewed"])
+        self.assertTrue(checkpoints["q4-acceptance"]["reviewed"])
+
+    def test_withdrawn_test_ownership_survives_reusing_item_id_with_other_dependencies(self):
+        from workflow import jira_tests
+
+        main, optional = "tapdata/tapdata", "tapdata/tapdata-manager"
+        plan = self.plan("reused-case", method="manual", repo=optional)
+        self.apply("item", {"plan": dict(plan, case_ref="TAP-T1"), "reason": "原配套仓独立检查"})
+        current = task_store.read_task(self.base)
+        current.pop("repositories")
+        binding = current["task_repositories"].pop(optional)
+        current["history"].append({"event": "replan", "decision_ref": "fixture:withdraw",
+            "withdrawn": {optional: {"binding": binding, "pull_requests": []}}})
+        task_store.write_task(self.base, current)
+        self.task = task_store.read_task(self.base)
+        self.apply("item", {"plan": dict(plan, repository=main, case_ref="TAP-T2"), "reason": "复用 ID 登记主仓检查"})
+        current = task_store.read_task(self.base)
+        current["history"].append({"event": "replan", "decision_ref": "fixture:joint",
+            "jira_test_coverage": {"TAP-T2": [main, "tapdata/tapdata-common-lib"]},
+            "request": {"impact": {"items": [plan["id"]], "cross_repository_checks": {
+                plan["id"]: [main, "tapdata/tapdata-common-lib"]}}}})
+        self.assertEqual({optional: ["TAP-T1"]}, jira_tests.withdrawn_test_ownership(self.base, current))
+
+    def test_legacy_joint_test_remains_managed_after_the_plan_changes_case_ref(self):
+        from workflow import jira_tests
+
+        main, optional = "tapdata/tapdata", "tapdata/tapdata-manager"
+        plan = self.plan("legacy-joint", method="manual", repo=optional)
+        self.apply("item", {"plan": dict(plan, case_ref="TAP-T1"), "reason": "旧版原始用例"})
+        current = task_store.read_task(self.base)
+        dependencies = {plan["id"]: [main, optional]}
+        current["history"].append({"event": "replan", "decision_ref": "fixture:legacy",
+            "request": {"impact": {"cross_repository_checks": dependencies}}})
+        current["replan"] = {"item_dependencies": dependencies}
+        task_store.write_task(self.base, current)
+        self.task = task_store.read_task(self.base)
+        self.apply("item", {"plan": dict(plan, case_ref="TAP-T2"), "reason": "改用另一用例"})
+        current = task_store.read_task(self.base)
+        current.pop("repositories")
+        binding = current["task_repositories"].pop(optional)
+        current["history"].append({"event": "replan", "decision_ref": "fixture:withdraw",
+            "jira_test_coverage": {"TAP-T2": [main, optional]},
+            "withdrawn": {optional: {"binding": binding, "pull_requests": []}}})
+        self.assertEqual({}, jira_tests.withdrawn_test_ownership(self.base, current))
+
     def test_configured_acceptance_checkpoint_for_manual_evidence(self):
         from workflow import jira_status, jira_tests
         self.rename_acceptance_checkpoint()
@@ -2220,6 +2643,56 @@ class QualityTests(unittest.TestCase):
         self.assertEqual(prior, item["executions"])
         self.assertIsNone(item["decision"])
         self.assertIn("不证明", item["evidence_gap"])
+
+    def test_taptest_made_independent_requires_fresh_scope_readback(self):
+        from workflow import quality_write
+
+        main, optional = "tapdata/tapdata", "tapdata/tapdata-manager"
+        self.task["source_prepared"] = True
+        self.task["replan"] = {"item_dependencies": {"case-a": [main, optional]}}
+        with mock.patch.object(quality, "git_revision", return_value="a" * 40) as revision:
+            self.save_task()
+            self.taptest_plan()
+            old_snapshot = self.taptest_snapshot()
+            self.apply("jira_status", {"snapshot": old_snapshot})
+            self.assertNotIn("jira_status", self.view()["items"]["case-a"])
+            current = task_store.read_task(self.base)
+            current.pop("repositories")
+            binding = current["task_repositories"].pop(optional)
+            current["history"].append({"event": "replan", "decision_ref": "fixture:withdraw",
+                "ts": proof()["at"], "request": {"impact": {"items": ["case-a"],
+                    "cross_repository_checks": {"case-a": []}}},
+                "withdrawn": {optional: {"binding": binding, "pull_requests": []}}})
+            current["replan"] = {"item_dependencies": {"case-a": []}, "item_revisions": {"case-a": "independent"}}
+            task_store.write_task(self.base, current)
+            self.task = task_store.read_task(self.base)
+            self.select()
+            self.checkpoint("q1-intake")
+            self.checkpoint("q2-plan")
+            self.assertFalse(self.view()["items"]["case-a"]["jira_status"]["passed"])
+            self.apply("jira_status", {"snapshot": old_snapshot})
+            self.assertFalse(self.view()["items"]["case-a"]["jira_status"]["passed"])
+            self.apply("jira_status", {"snapshot": self.taptest_snapshot()})
+            view = self.automatic_checkpoint()
+            self.assertTrue(view["checkpoints"]["q3-draft"]["reviewed"])
+            self.assertTrue(view["checkpoints"]["q4-acceptance"]["reviewed"])
+            self.assertEqual([], view["items"]["case-a"]["executions"])
+            self.assertIsNone(view["items"]["case-a"]["decision"])
+            plan = dict(view["items"]["case-a"]["plan"], target_revision="a" * 40)
+            self.apply("item", {"plan": plan, "reason": "记录实际运行版本"})
+            self.execute(origin="taptest", execution_id="old-commit-pass", executed_at=proof()["at"])
+            revision.return_value = "b" * 40
+            view = self.apply("jira_status", {"snapshot": self.taptest_snapshot()})
+            self.assertTrue(view["checkpoints"]["q4-acceptance"]["reviewed"])
+            ctx = quality.context(self.base, self.task)
+            model = quality.replay(quality.load(self.base, self.task), ctx)
+            rules = quality.config(self.base, self.task)
+            body = quality_write.checkpoint_body(model, "q4-acceptance", rules, ctx)
+            self.assertNotIn("fixture:report/old-commit-pass", body)
+            self.assertIn("fixture:TAP-T1", body)
+            legacy = quality_write.checkpoint_body(model, "q4-acceptance", rules,
+                                                   dict(ctx, execution_evidence_version=5))
+            self.assertIn("fixture:report/old-commit-pass", legacy)
 
     def test_taptest_invalid_facts_pending_and_multiple_links_fail_closed(self):
         from workflow import jira_tests
@@ -2761,6 +3234,37 @@ class QualityTests(unittest.TestCase):
         self.task['facts']['fix_plan']['risks'].append('新增风险'); self.save_task()
         self.assertFalse(self.view()['checkpoints'][cp]['publication_resolved'])
 
+    def test_collaboration_resolution_rechecks_changed_checkpoint_material(self):
+        from workflow import quality_write
+
+        self.taptest_plan()
+        self.apply("jira_status", {"snapshot": self.taptest_snapshot()})
+        checkpoint = "q4-acceptance"
+        state = quality.load(self.base, self.task)
+        ctx = dict(quality.context(self.base, self.task), execution_evidence_version=5)
+        rules = quality.config(self.base, self.task)
+        model = quality.replay(state, ctx)
+        payload = {"checkpoint": checkpoint, "snapshot": quality_write.snapshot(model, rules, ctx, checkpoint),
+                   "reason": "现有协作消息已覆盖当时的验收素材", "source_ref": "fixture:old-comment"}
+        legacy = {"at": proof()["at"], "rules": rules, "context": ctx,
+                  "command": {"action": "publication_decision", "payload": payload}}
+        unchanged = "q1-intake"
+        intact = dict(legacy, command={"action": "publication_decision", "payload": dict(payload,
+            checkpoint=unchanged, snapshot=quality_write.snapshot(model, rules, ctx, unchanged))})
+        state["events"].extend([intact, legacy])
+        state["revision"] += 2
+        task_store._write_json_atomic(quality.state_path(self.base, self.task), state)
+        checkpoints = self.view()["checkpoints"]
+        self.assertTrue(checkpoints[unchanged]["publication_resolved"])
+        view = checkpoints[checkpoint]
+        self.assertTrue(view["reviewed"])
+        self.assertFalse(view["publication_resolved"])
+        self.assertIn("fixture:TAP-T1", view["publication_body"])
+        payload = dict(payload, snapshot=view["publication_snapshot"], reason="已核对当前 Jira 回读依据")
+        updated = self.apply("publication_decision", payload)["checkpoints"][checkpoint]
+        self.assertTrue(updated["publication_resolved"])
+        self.assertEqual(legacy, quality.load(self.base, self.task)["events"][-2])
+
     def test_stage_summary_omits_complex_plan_but_keeps_current_results_and_risks(self):
         from workflow.quality_write import jira_field_body
         self.feature_profile()
@@ -2797,6 +3301,11 @@ class FeatureFlowTests(unittest.TestCase):
         shutil.copytree(ROOT / "projects", self.product / "projects")
         shutil.copytree(ROOT / "contracts", self.product / "contracts")
         shutil.copytree(ROOT / "policies", self.product / "policies")
+        # 此流程使用隔离的本地远端。中央 Wiki 刷新由共享仓专项验证。
+        project_profile = self.product / "projects/tapdata/profile.json"
+        profile = json.loads(project_profile.read_text())
+        profile["wiki_update_before_takeover"] = False
+        project_profile.write_text(json.dumps(profile))
         self.git("init", "-q", "-b", "develop", str(self.seed))
         (self.seed / "feature.py").write_text("def value():\n    return 0\n")
         (self.seed / "verify.py").write_text("from feature import value\nassert value() == 1\n")
@@ -3354,6 +3863,22 @@ class TestCoverageClosureTests(unittest.TestCase):
         self.assertTrue(self.problems())
         self.assertEqual(self.head, self.material['head_revision'])
 
+    def test_pr_summary_does_not_render_ci_bound_to_withdrawn_repository(self):
+        optional = 'tapdata/tapdata-manager'
+        self.ctx['repositories'][optional] = {'live_revision': 'b' * 40}
+        self.refresh()
+        self.ctx['repositories'].pop(optional)
+        self.ctx['withdrawn_repositories'] = [optional]
+        problems, summaries = self.c.publication_problems(
+            self.task, self.packet, self.model, self.ctx, self.rules, self.version)
+        self.assertTrue(any('ci 材料已失效' in reason for reason in problems), problems)
+        self.assertNotIn(self.repo, summaries)
+        self.refresh()
+        problems, summaries = self.c.publication_problems(
+            self.task, self.packet, self.model, self.ctx, self.rules, self.version)
+        self.assertEqual([], problems)
+        self.assertIn('已覆盖', summaries[self.repo])
+
     def test_summary_retains_nonexecution_and_missing_case_dispositions(self):
         self.missing(); self.link_issue()
         body = self.packet['pull_requests'][0]['body']
@@ -3579,6 +4104,41 @@ class VerificationContractTests(unittest.TestCase):
         p["results"][0]["level"] = "L1"
         p["results"][0]["case_coverage"] = {"status": "covered", "reason": "真实用例覆盖", "framework_supported": True, "cases": it_case_results()}
         return p
+
+    def test_checkpoint_publication_omits_stale_ci_on_unchanged_repository(self):
+        from workflow import quality_write
+        rules = json.loads((ROOT / "projects/tapdata/quality-feature.json").read_text())
+        rules.pop("verification_plan")
+        checkpoints = ("q5-review", "q6-delivery")
+        rules["verification_checkpoints"] = {cp: ["ci"] for cp in checkpoints}
+        ctx = dict(self.ctx, issue_key="TAP-123", run_id="TAP-123-00000001",
+                   facts={key: "已核实" for key in rules["plan_fact_keys"]})
+        repos = ctx["repositories"]
+        repos["a/repo"]["base_sha"] = "a" * 40
+        repos["b/repo"] = {"live_revision": "b" * 40, "base_sha": "a" * 40, "ci_digest": "run-2"}
+        repos["c/optional"] = {"live_revision": "c" * 40, "base_sha": "c" * 40}
+        model = {"items": {}, "checkpoints": {}, "publications": {}}
+        stale = self.ci_material()
+        stale["results"][0]["report_ref"] = "fixture:stale-ci-pass"
+        self.v.record(model, stale, ctx, rules)
+        del repos["c/optional"]
+        current = self.ci_material()
+        current.update(repository="b/repo", target_revision="b" * 40, head_revision="b" * 40)
+        current["results"][0]["report_ref"] = "fixture:current-ci-pass"
+        self.v.record(model, current, ctx, rules)
+        self.assertTrue(self.v.material_problems(model["verification"]["a/repo"]["ci"], "a/repo", "ci", ctx, rules))
+        self.assertEqual([], self.v.problems(model, ctx, ["ci"], rules))
+        for cp in checkpoints:
+            for style in ("human-text-v1", "human-text-v2", "human-text-v3"):
+                with self.subTest(checkpoint=cp, style=style):
+                    rules["comment_format"] = style
+                    digest = quality.checkpoint_view(model, cp, rules, ctx)["digest"]
+                    model["checkpoints"][cp] = {"digest": digest, "decision": {"outcome": "not_applicable", "reason": "验证材料范围核对"}}
+                    body = quality_write.checkpoint_body(model, cp, rules, ctx)
+                    self.assertIn("fixture:current-ci-pass", body)
+                    self.assertNotIn("fixture:stale-ci-pass", body)
+                    historical = quality_write.checkpoint_body(model, cp, rules, dict(ctx, execution_evidence_version=2))
+                    self.assertIn("fixture:stale-ci-pass", historical)
 
     def test_ci_cannot_omit_planned_integration_even_when_other_checks_pass(self):
         rules = self.integration_rules()

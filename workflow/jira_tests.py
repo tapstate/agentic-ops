@@ -2,6 +2,13 @@
 """从调用方提供的 Jira 快照核对关联 Test；不访问 Jira 或创建用例。"""
 from __future__ import annotations
 
+import re
+from datetime import datetime, timezone
+
+
+def valid_test_key(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Z][A-Z0-9_]*-[A-Z0-9]+", value))
+
 
 def _text(value):
     return isinstance(value, str) and bool(value.strip())
@@ -21,19 +28,24 @@ def _policy(rules):
     return policy, relations, issue_types
 
 
-def _details(document):
+def _details(document, withdrawn_keys):
     values = document.get("linked_test_details")
     if not isinstance(values, list):
         return None, ["Jira 快照缺少 linked_test_details；请读取每个关联 Test 的 Test Details，或请用户提供 Test key、Test Type、用例版本引用和 Jira 来源。"]
     by_key, problems = {}, []
+    observed_keys = set()
     for value in values:
         if not isinstance(value, dict) or not _text(value.get("key")):
             problems.append("linked_test_details 含缺少 Test key 的记录")
             continue
         key = value["key"].upper()
-        if key in by_key:
-            problems.append("linked_test_details 中 Test %s 重复" % key)
+        if key in withdrawn_keys:
             continue
+        if key in observed_keys:
+            problems.append("linked_test_details 中 Test %s 重复" % key)
+            by_key.pop(key, None)
+            continue
+        observed_keys.add(key)
         if not _text(value.get("test_type")):
             problems.append("关联 Test %s 无法读取 Test Type；请从 Jira Test Details 补充或请用户提供。" % key)
             continue
@@ -103,10 +115,32 @@ def accepted_it(model, report, ctx, rules):
     return True
 
 
+def readback_after(snapshot, run_id, boundary, *, received_at=None):
+    try:
+        observed = datetime.fromisoformat(snapshot.get("observed_at"))
+        return (snapshot.get("run_id") == run_id
+                and datetime.fromisoformat(boundary) < observed
+                and (received_at is None or observed <= received_at))
+    except (ValueError, TypeError):
+        return False
+
+
 def acceptance_tests(base, task, document, rules):
     """Shared live admission for status sync and PR Ready; historical replay stays unchanged."""
     from workflow import jira_status, quality
-    original = linked_tests(document, task["issue_key"], rules)
+    withdrawn, status_boundaries = withdrawal_test_scope(base, task)
+    withdrawn_keys = {key for keys in withdrawn.values() for key in keys}
+    original = linked_tests(document, task["issue_key"], rules, withdrawn_keys)
+    stale = []
+    received_at = datetime.now(timezone.utc)
+    for test in original[1]:
+        key = test["key"]
+        if key not in status_boundaries or not test.get("status_rule"):
+            continue
+        if not readback_after(document, task["run_id"], status_boundaries[key], received_at=received_at):
+            stale.append("共享 Test %s 须使用本次撤回后采集的 Jira 状态" % key)
+    if stale:
+        return original[0] + stale, original[1], original[2]
     if not original[0] or not (rules.get("verification_plan") or {}).get("case_coverage"):
         return original
     effective = rules
@@ -116,10 +150,79 @@ def acceptance_tests(base, task, document, rules):
         report = quality.report(state, rules, ctx, base=base, task=task)
         if accepted_it(quality.replay(state), report, ctx, rules):
             effective = dict(rules, pr_ready=dict(rules.get("pr_ready", {}), require_linked_test_tasks=False))
-    return linked_tests(document, task["issue_key"], effective)
+    return linked_tests(document, task["issue_key"], effective, withdrawn_keys)
 
 
-def linked_tests(document, issue_key, rules):
+def plan_test_coverage(items, dependencies):
+    """记录依赖声明当时所关联的 Jira Test。"""
+    coverage = {}
+    for item_id, names in dependencies.items():
+        if not names or item_id not in items:
+            continue
+        key = items[item_id]["plan"]["case_ref"].strip().upper()
+        if valid_test_key(key):
+            coverage.setdefault(key, set()).update(names)
+    return {key: sorted(names) for key, names in coverage.items()}
+
+
+def withdrawal_test_scope(base, task, state=None):
+    """返回专属撤回仓的 Test 归属和共享 Test 的回读时间边界。"""
+    from workflow import quality, task_handoff, task_store
+    restored = task_handoff.restored_withdrawals(task)
+    withdrawn = (restored.keys() | task_store.withdrawn_repositories(task).keys()) - task.get("task_repositories", {}).keys()
+    if not withdrawn:
+        return {}, {}
+    owners = {}
+    for name, row in restored.items():
+        for key in row.get("jira_test_keys", []):
+            owners.setdefault(key, set()).add(name)
+    if state is None:
+        state = quality.load(base, task)
+    legacy_coverage = {}
+    for event in task.get("history", []):
+        if event.get("event") != "replan":
+            continue
+        if "jira_test_coverage" in event:
+            for key, names in event.get("jira_test_coverage", {}).items():
+                owners.setdefault(key, set()).update(names)
+        else:
+            checks = event.get("request", {}).get("impact", {}).get("cross_repository_checks", {})
+            for item_id, names in checks.items():
+                legacy_coverage.setdefault(item_id, set()).update(names)
+    for event in state["events"]:
+        command = event["command"]
+        if command["action"] == "item":
+            plan = command["payload"]["plan"]
+            key = plan["case_ref"].strip().upper()
+            if valid_test_key(key):
+                ctx = event["context"]
+                dependencies = ctx.get("item_dependency_revisions", {}).get(plan["id"], {})
+                names = {plan["repository"]} | dependencies.keys()
+                if not ctx.get("withdrawn_repositories"):
+                    # 旧声明没有用例快照，撤回前同 ID 的 Test 均可能属于联合范围。
+                    names.update(legacy_coverage.get(plan["id"], ()))
+                owners.setdefault(key, set()).update(names)
+    result = {}
+    for key, names in sorted(owners.items()):
+        if names <= withdrawn:
+            for name in names:
+                result.setdefault(name, []).append(key)
+    boundaries = {}
+    for event in task.get("history", []):
+        retired = event.get("withdrawn", {}) if event.get("event") == "replan" else {}
+        boundary = task_store.replan_evidence_boundary(event) if retired else None
+        if boundary is not None or (retired and event.get("evidence_boundary_pending")):
+            for key, names in owners.items():
+                if names & retired.keys() and not names <= withdrawn:
+                    boundaries[key] = boundary
+    return result, boundaries
+
+
+def withdrawn_test_ownership(base, task, state=None):
+    return withdrawal_test_scope(base, task, state)[0]
+
+
+def linked_tests(document, issue_key, rules, withdrawn_keys=()):
     """返回 (problems, managed, ignored)。
 
     ``linked_test_details`` 是 Agent 从 Jira/Xray 读取后随快照提供的事实，不是本地
@@ -138,6 +241,7 @@ def linked_tests(document, issue_key, rules):
     _, relations, issue_types = _policy(rules)
     problems = []
     candidates = {}
+    invalid_links = set()
     for link in links:
         if not isinstance(link, dict) or not isinstance(link.get("type"), dict):
             problems.append("Jira 已链接工作项格式无效，无法确认关联 Test")
@@ -156,18 +260,22 @@ def linked_tests(document, issue_key, rules):
             if not _text(target.get("key")):
                 problems.append("关联测试任务链接缺少工作项 key")
                 continue
+            key = target["key"].upper()
+            if key in withdrawn_keys:
+                continue
             target_fields = target.get("fields")
             issue_type = (target_fields or {}).get("issuetype") if isinstance(target_fields, dict) else None
             if not isinstance(issue_type, dict) or issue_type.get("name") not in issue_types:
                 problems.append("关联任务 %s 不是允许的测试任务类型（期望 %s）" %
                                 (target.get("key") or "未知", "、".join(sorted(issue_types))))
+                invalid_links.add(key)
                 continue
-            candidates[str(target["key"]).upper()] = target
+            candidates[key] = target
 
     # 只有显式 false 才免除独立 Test；链接事实缺失或已有链接损坏仍不能放行。
     if not candidates and (rules.get("pr_ready") or {}).get("require_linked_test_tasks") is False:
         return problems, [], []
-    detail_by_key, detail_problems = _details(document)
+    detail_by_key, detail_problems = _details(document, withdrawn_keys)
     problems.extend(detail_problems)
     if detail_by_key is None:
         detail_by_key = {}
@@ -178,7 +286,7 @@ def linked_tests(document, issue_key, rules):
     type_rules = (rules.get("tests_passed") or {}).get("test_types") or {}
     ignored_rules = (rules.get("tests_passed") or {}).get("ignored_test_types") or {}
     managed, ignored = [], []
-    for key in sorted(candidates):
+    for key in sorted(candidates.keys() - invalid_links):
         detail = detail_by_key.get(key)
         if not detail:
             problems.append("关联 Test %s 未返回 Test Details；请读取 Test Type、用例版本引用和 Jira 来源，或请用户提供。" % key)
@@ -254,8 +362,7 @@ def status_assessment(test):
             "case_version": test["case_version"], "problems": problems}
 
 
-def snapshot_assessment(snapshot, rules, ctx):
-    from datetime import datetime
+def snapshot_assessment(snapshot, rules, ctx, *, received_at=None):
     if snapshot.get("run_id") != ctx["run_id"] or not _text(snapshot.get("source_ref")):
         raise ValueError("Jira 测试快照必须绑定当前 run 和来源")
     observed = snapshot.get("observed_at", "")
@@ -265,12 +372,21 @@ def snapshot_assessment(snapshot, rules, ctx):
             raise ValueError()
     except (ValueError, TypeError, AttributeError):
         raise ValueError("Jira 测试快照需要带时区 observed_at")
-    problems, tests, ignored = linked_tests(snapshot, ctx["issue_key"], rules)
+    if received_at is not None and stamp > received_at:
+        raise ValueError("Jira 测试快照 observed_at 晚于接收时间")
+    problems, tests, ignored = linked_tests(snapshot, ctx["issue_key"], rules, ctx.get("withdrawn_test_keys", ()))
     if problems:
         raise ValueError("；".join(problems))
-    return {"run_id": ctx["run_id"], "source_ref": snapshot["source_ref"], "observed_at": observed,
-            "tests": {t["key"]: status_assessment(t) for t in tests if t.get("status_rule")},
-            "revisions": {name: row.get("live_revision") for name, row in ctx["repositories"].items()}}
+    result = {"run_id": ctx["run_id"], "source_ref": snapshot["source_ref"], "observed_at": observed,
+              "tests": {t["key"]: status_assessment(t) for t in tests if t.get("status_rule")},
+              "revisions": {name: row.get("live_revision") for name, row in ctx["repositories"].items()}}
+    if ctx.get("execution_evidence_version", 4) >= 4:
+        boundaries = ctx.get("execution_scope_boundaries", {})
+        scopes = {key: revision for key, revision in ctx.get("execution_scope_revisions", {}).items()
+                  if key not in boundaries or readback_after(snapshot, ctx["run_id"], boundaries[key])}
+        if scopes:
+            result["scope_revisions"] = scopes
+    return result
 
 
 def item_assessment(plan, rules, ctx):
@@ -280,9 +396,17 @@ def item_assessment(plan, rules, ctx):
     if not applies:
         return None
     record = ctx.get("jira_assessment") or {}
-    value = record.get("tests", {}).get(str(plan["case_ref"]).upper())
+    key = str(plan["case_ref"]).upper()
+    value = record.get("tests", {}).get(key)
     fresh = (record.get("run_id") == ctx["run_id"] and
              record.get("revisions", {}).get(plan["repository"]) == ctx["repositories"][plan["repository"]].get("live_revision"))
+    if ctx.get("execution_evidence_version", 4) >= 4:
+        scope_revision = ctx.get("execution_scope_revisions", {}).get(plan["id"])
+        if scope_revision is not None:
+            fresh = fresh and record.get("scope_revisions", {}).get(plan["id"]) == scope_revision
+    boundaries = ctx.get("jira_test_status_boundaries", {})
+    if key in boundaries:
+        fresh = fresh and readback_after(record, ctx["run_id"], boundaries[key])
     return dict(value or {"evidence_type": "jira_status", "passed": False, "problems": ["缺少关联 Jira 状态回读"]},
                 passed=bool(value and value["passed"] and fresh), fresh=fresh)
 
@@ -291,9 +415,9 @@ def with_snapshot(ctx, snapshot, rules):
     if snapshot is None or not any(r.get("accepted_statuses") for r in
             (rules.get("tests_passed") or {}).get("test_types", {}).values()):
         return ctx
-    _, tests, _ = linked_tests(snapshot, ctx["issue_key"], rules)
+    _, tests, _ = linked_tests(snapshot, ctx["issue_key"], rules, ctx.get("withdrawn_test_keys", ()))
     if any(t.get("status_rule") for t in tests):
-        return dict(ctx, jira_assessment=snapshot_assessment(snapshot, rules, ctx))
+        return dict(ctx, jira_assessment=snapshot_assessment(snapshot, rules, ctx, received_at=datetime.now(timezone.utc)))
     # A new empty or changed link set must invalidate previously accepted status items.
     if ctx.get("jira_assessment"):
         return dict(ctx, jira_assessment={})

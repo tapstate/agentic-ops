@@ -24,6 +24,9 @@ from workflow.git_environment import git_environment
 from workflow import station_context
 
 MANIFEST_PATH = "contracts/station-state-compatibility.json"
+WITHDRAWAL_STATE_EPOCH = 40
+
+
 def validate_manifest(document, label):
     try:
         return station_context.validate_manifest(document)
@@ -83,10 +86,28 @@ def load_station_registry(product_root, required=False):
 def check_upgrade(product_root, current_ref, target_ref, operation="update"):
     current = manifest_at_ref(product_root, current_ref)
     target = manifest_at_ref(product_root, target_ref)
-    if current["station_state_epoch"] == target["station_state_epoch"]:
+    before, after = current["station_state_epoch"], target["station_state_epoch"]
+    if before == after:
         return []
     stations = load_station_registry(product_root, required=True)
+    withdrawal_rollback = operation == "rollback" and after < WITHDRAWAL_STATE_EPOCH <= before
     if target.get("validation") == "feature":
+        if withdrawal_rollback:
+            from workflow import station_replan
+            blockers = []
+            for station in stations:
+                try:
+                    problem = station_replan.rollback_problem(station, product_root)
+                except (OSError, KeyError, TypeError, ValueError) as error:
+                    problem = "无法核实工位回退兼容性：%s" % error
+                if problem:
+                    blockers.append("- %s：%s" % (station, problem))
+            if blockers:
+                raise ValueError("\n".join([
+                    "目标版本无法安全读取以下工位的撤回或质量状态，产品版本尚未切换：%s -> %s。" % (current_ref, target_ref),
+                    "请用当前版本恢复在途操作或保全成果，再按现有工位退出流程处理受阻工位。",
+                    *blockers,
+                ]))
         return []
     if not stations:
         return []

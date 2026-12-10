@@ -132,7 +132,7 @@ class PythonRuntimeTests(unittest.TestCase):
         (station / 'source/retained.txt').write_text('source work')
         (station / 'config/retained.txt').write_text('configuration')
         preserved = {p: p.read_bytes() for p in (station / '.agenticops/current-task.json', station / 'source/retained.txt', station / 'config/retained.txt')}
-        for name in ('bootstrap', 'contracts'):
+        for name in ('bootstrap', 'contracts', 'workflow'):
             shutil.copytree(ROOT / name, seed / name, dirs_exist_ok=True, ignore=shutil.ignore_patterns('__pycache__'))
         shutil.copy2(ROOT / 'agenticops', seed / 'agenticops')
         run('git', '-C', str(seed), 'add', '.')

@@ -517,10 +517,17 @@ def field_sync_actions(base, task):
         else:
             due = task.get("stage") in ("pr_review", "ci_validation", "completed")
             if task.get("stage") == "implementation":
-                model = quality.replay(quality.load(base, task))
-                due = any(item["plan"]["timing"] == "after_fix" and item["executions"]
-                          for item in model["items"].values()) or any(
-                              "local" in entries for entries in model.get("verification", {}).values())
+                from workflow import quality_write, verification
+                context = quality.context(base, task) if task_store.withdrawn_repositories(task) else None
+                model = quality.replay(quality.load(base, task), context)
+                due = any(item["plan"]["timing"] == "after_fix" and (
+                    quality_write.publication_executions(item, context) if context else item["executions"])
+                    for item in model["items"].values())
+                if not due:
+                    rules = quality.config(base, task) if context else None
+                    due = any("local" in entries and (not context or not verification.material_problems(
+                        entries["local"], repo, "local", context, rules, check_dispositions=False))
+                        for repo, entries in model.get("verification", {}).items())
         if not due:
             continue
         key = rule["jira_id"]
