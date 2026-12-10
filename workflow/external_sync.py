@@ -164,9 +164,14 @@ def warnings(base, task, report=None):
             if node in status_rules["attempts"] and node not in attempts:
                 add("jira_status:" + node, "deferred", "本节点尚无同步记录")
     plan = task.get("facts", {}).get("issue_version_plan", {})
-    version_receipt = load(base, task).get("problem_version", {})
-    if (not repair_delivery.enabled(task) and plan.get("sync_status") == "pending"
-            and version_receipt.get("fact_digest") != quality.digest(task.get("facts", {}).get("problem_version"))):
+    if repair_delivery.enabled(task):
+        if (not task.get("archive_ref") and task.get("stage") in ("implementation", "pr_review", "ci_validation")
+                and repair_delivery.impact_problems(base, task)):
+            add("affected_versions", "deferred", "按有效方案授权回写并回读已证实的 Jira 影响版本；开 Draft PR 前复核最新范围",
+                plan.get("source_ref", ""))
+    elif (plan.get("sync_status") == "pending"
+          and load(base, task).get("problem_version", {}).get("fact_digest")
+          != quality.digest(task.get("facts", {}).get("problem_version"))):
         add("affected_versions", "deferred", "本地确认版本：%s；Jira 初始值：%s" % (
             "、".join(v["name"] for v in plan["versions"]),
             plan.get("observed", {}).get("issue", {}).get("fields", {}).get("versions")), plan.get("source_ref", ""))
@@ -416,7 +421,17 @@ def actions(base, task, report=None):
         if kind == "takeover_summary" or kind.startswith(("checkpoint:", "comment:", "jira_fields:")):
             continue
         add(kind, kind, warning["status"], reason=warning["reason"])
-        if kind in ('jira_worklog', 'jira_worklog_timing'):
+        if kind == "affected_versions" and repair_delivery.enabled(task):
+            outstanding = [{key: row[key] for key in ("run_id", "operation_id")}
+                           for row in jira_status.pending_field_writes(base, task) if "versions" in row["fields"]]
+            if outstanding:
+                result[-1].update(status="unknown", next_action="maintenance_handoff", operations=outstanding,
+                    reason="影响版本存在尚未回读的字段写入，先核对原 run 和原操作。")
+            else:
+                result[-1].update(command={"script": "workflow/external_sync.py", "action": "impact-readback"},
+                    guidance="按有效 Jira 写入授权读取当前字段，保留已有有效版本，追加已证实的版本 ID 并回读；"
+                             "有新增事实再写评论，无已证实版本时记录原因。写入结果未知先回读原操作。")
+        elif kind in ('jira_worklog', 'jira_worklog_timing'):
             result[-1].update(next_action=('readback' if recovery else 'maintenance_handoff')
                              if warning['status'] == 'unknown' else 'inspect_worklog',
                 command={'script': 'workflow/jira_worklog.py', 'action': 'status', 'issue_key': task['issue_key']},

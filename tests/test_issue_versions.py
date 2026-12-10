@@ -15,7 +15,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from workflow import git_refs, issue_versions, task, task_store
+from workflow import external_sync, git_refs, issue_versions, repair_delivery, task, task_store
 from station_fixture import save_task as save_station_task
 
 
@@ -62,6 +62,36 @@ class IssueVersionsTests(unittest.TestCase):
         newer = copy.deepcopy(self.payload)
         newer["issue"]["fields"]["versions"] = [{"name": "externally changed"}]
         self.assertEqual(self.resolve(newer)["observed"], result["observed"])
+
+    def test_confirmed_impact_is_due_at_implementation_and_clears_after_readback(self):
+        self.task["facts"][issue_versions.FACT] = self.resolve()
+
+        def has_impact_warning():
+            return any(row["kind"] == "affected_versions"
+                       for row in external_sync.warnings(self.base, self.task))
+
+        self.task["stage"] = "design_review"
+        self.assertFalse(has_impact_warning())
+        self.task["stage"] = "implementation"
+        self.assertTrue(has_impact_warning())
+        pending = {"operation_id": "fixture-op", "run_id": "run-previous", "source_ref": "fixture:prior-write",
+                   "fields": {"versions": [{"id": "1"}]}}
+        with mock.patch.object(external_sync.jira_status, "pending_field_writes", return_value=[pending]):
+            actions = external_sync.actions(self.base, self.task)["sync_actions"]
+        action = next(row for row in actions if row["kind"] == "affected_versions")
+        self.assertEqual("maintenance_handoff", action["next_action"])
+        self.assertEqual([{key: pending[key] for key in ("run_id", "operation_id")}], action["operations"])
+        receipt = repair_delivery.impact_receipt(self.task, {
+            "issue": self.payload["issue"], "source_ref": "fixture:jira-readback",
+            "summary_ref": "fixture:jira-comment", "affected_version_ids": ["1", "2"],
+        })
+        stored = task_store.read_task(self.base, self.task["issue_key"])
+        stored["facts"] = self.task["facts"]
+        stored["stage"] = "implementation"
+        task_store.write_task(self.base, stored)
+        external_sync.save_receipt(self.base, task_store.read_task(self.base, self.task["issue_key"]),
+                                   "repair_impact", receipt)
+        self.assertFalse(has_impact_warning())
 
     def test_execution_branch_requires_confirmation_and_real_git_ref(self):
         self.payload["effective"].pop("proof")

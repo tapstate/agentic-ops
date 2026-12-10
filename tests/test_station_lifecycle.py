@@ -582,6 +582,7 @@ class StationTests(unittest.TestCase):
             self.assertFalse(report["advance_ready"])
             self.assertEqual(result["problems"], report["blockers"])
             self.assertEqual("verify_merge", report["delivery_handoff"]["action"])
+            self.assertIn("任务仍在进行", report["progress"]["summary"][0])
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(3, task_cli.cmd_advance(args))
         self.assertEqual(before, task)

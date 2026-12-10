@@ -3616,6 +3616,8 @@ class FeatureFlowTests(unittest.TestCase):
             next_result = json.loads(self.cli("task.py", "next", mutation=False))
             self.assertTrue(next_result['advance_ready'], next_result['blockers'])
             self.assertEqual("sync_jira_then_complete", next_result['delivery_handoff']['action'])
+            self.assertIn(f"{self.repo} PR #1 已回读合入 develop。", next_result['progress']['summary'])
+            self.assertTrue(any("Jira 结算尚无" in item for item in next_result['progress']['summary']))
             doc["transitions"] = [{"id": "111", "to": {"name": "Merged"}, "fields": {
                 "customfield_10414": {"name": "Customer Requirement Acceptance", "required": False,
                                       "schema": {"type": "option"}}}}]
@@ -3624,6 +3626,10 @@ class FeatureFlowTests(unittest.TestCase):
             self.assertIn("customfield_10414", missing_decision["blocking_fields"])
             # Jira 已到目标也不能替代当前候选合并核验。
             doc["issue"]["fields"]["status"]["name"] = "Merged"
+            reached = jira_status.prepare(self.ws, "TAP-123", "merged", doc, "op-fixture-already-merged")
+            self.assertEqual("satisfied", reached["outcome"])
+            observed = json.loads(self.cli("task.py", "next", mutation=False))["progress"]["summary"]
+            self.assertTrue(any("Jira 结算已回读为 Merged" in item for item in observed))
             self.cli("task.py", "repository", "record-result", "--repo", self.repo, "--pr", "2")
             bad = jira_status.prepare(self.ws, "TAP-123", "merged", doc, "op-fixture-newhead")
             self.assertEqual("delivery_not_verified", bad['reason'])
@@ -3636,6 +3642,7 @@ class FeatureFlowTests(unittest.TestCase):
             final = json.loads(self.cli("task.py", "next", mutation=False))
             self.assertEqual("completed", final['stage'])
             self.assertEqual("cleanup_preflight", final['delivery_handoff']['action'])
+            self.assertIn("仍须凭任务清理回执确认工位释放", final['progress']['summary'][0])
             self.assertNotIn("等待合并", final['guidance'])
 
 
