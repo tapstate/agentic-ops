@@ -14,6 +14,7 @@ if __name__ == "__main__" and not globals().get("_AO_PRODUCT_ENTRY"):
 import argparse
 import re
 import json
+import subprocess
 import sys
 import time
 import uuid
@@ -651,7 +652,10 @@ def _next_guidance(base, task):
 
 def _print_next(task, base):
     from workflow import external_sync
-    print(json.dumps(external_sync.safe_actions(base, task), ensure_ascii=False, indent=2))
+    sync = external_sync.safe_actions(base, task)
+    for item in progress_view(base, task, sync)["summary"]:
+        print(item)
+    print(json.dumps(sync, ensure_ascii=False, indent=2))
     if task.get("archive_ref"):
         print("已有归档记录；核实新增成果，回读 cleanup-plan 并确认后清理任务。")
         return
@@ -674,10 +678,70 @@ def delivery_handoff(task, blockers):
     if task["stage"] != "ci_validation":
         return None
     if any("awaiting_merge" in str(problem) for problem in blockers):
-        return {"action": "verify_merge", "guidance": "先回读全部目标 PR，沿 ci.py watch / pr_ready.py 核对当前候选；仍待合并且已 Ready 时告知研发审查、合并后回来继续。收到合并消息后核验当前 Head、目标分支和合并提交，记录 delivery，再补齐 Jira 与本地完成；不自动合并。"}
+        return {"action": "verify_merge", "guidance": "先主动回读全部目标 PR，核对当前 Head 和目标分支。已 Ready 且待合并时明确由审查人处理；会话仍在运行时继续观察。接续时直接回读；确认合并后记录 delivery，继续 Jira 与本地收尾。"}
     if blockers:
         return {"action": "resolve_delivery_blockers", "guidance": "按全部完成缺项复用或补齐当前候选证据；Agent 可处理的继续执行，只集中交接缺失的真实事实、权限或人工决定。"}
     return {"action": "sync_jira_then_complete", "guidance": "完成预检通过；先按实时 Jira 状态顺序补齐字段和已配置转换并回读，处理同步待办，再 advance completed 并执行 task 清理预检。未知写入先恢复原操作；本地完成与 Jira 结果分别报告。"}
+
+
+def progress_view(base, task, sync):
+    """投影本地可核验事实；实时 GitHub 和 Jira 回读仍由 Agent 完成。"""
+    from workflow import engineering_baseline, external_sync, jira_status, pr_ready
+
+    summary = []
+    locally_complete = task["stage"] == "completed"
+    if locally_complete:
+        summary.append("本轮执行已完成；仍须凭任务清理回执确认工位释放。")
+    elif task.get("archive_ref"):
+        summary.append("当前 run 已归档；整单仍须核对后续工作和工位释放。")
+    else:
+        summary.append("任务仍在进行；Agent 继续当前阶段已授权工作。")
+    if not task.get("archive_ref"):
+        for repo in task.get("repositories", []):
+            name = repo["repository"]
+            binding = task.get("task_repositories", {}).get(name)
+            pr = repo.get("pull_request")
+            try:
+                receipt = (repository_delivery.current(binding, pr_ready.local_head(repo))
+                           if pr and binding and binding.get("deliveries") else None)
+            except (KeyError, TypeError, subprocess.TimeoutExpired):
+                receipt = None
+            if receipt:
+                summary.append(f"{name} PR #{receipt['pr']} 已回读合入 {receipt['target_branch']}。")
+            elif pr:
+                summary.append(f"{name} PR #{pr} 尚无当前候选的合并回执；由 Agent 回读 GitHub 核对。")
+    try:
+        plan = task.get("facts", {}).get(issue_versions.FACT, {})
+        receipts = external_sync.load(base, task)
+        if plan.get("sequential_delivery"):
+            line = receipts.get("repair_line", {})
+            plan_digest = engineering_baseline.digest(plan)
+            current = receipts.get("repair_impact", {}).get("plan_digest") == plan_digest
+            summary.append("当前修复线 %s；影响版本%s。" % (plan["primary_branch"],
+                "已有本轮 Jira 回执" if current else "待 Agent 核对并回读 Jira"))
+            if line.get("plan_digest") != plan_digest:
+                summary.append("本轮修复线交付及后续修复线尚待核对。")
+            else:
+                if line.get("fix_version_ids"):
+                    summary.append("已留存本轮修复版本的 Jira 回执；收尾时复核当前交付。")
+                if line.get("next_branch"):
+                    summary.append("交付回执曾记录下一条修复线 %s；按完成预检确认能否接续。" % line["next_branch"])
+        attempts = jira_status.load_state(base, task)["attempts"]
+        merged = attempts.get("merged", {})
+        observed = merged.get("readback_status")
+        if merged.get("outcome") == "satisfied" and merged.get("reason") == "target_already_reached":
+            observed = observed or merged.get("from_status")
+        if merged.get("outcome") in ("satisfied", "succeeded") and observed:
+            summary.append("Jira 结算已回读为 %s；当前状态由 Agent 重新核对。" % observed)
+        elif "merged" in jira_status.config(base, task).get("attempts", {}):
+            summary.append("Jira 结算尚无本轮完成回执；由 Agent 核对状态和同步待办。")
+    except (OSError, ValueError, KeyError, TypeError):
+        summary.append("版本或 Jira 记录未能核验；由 Agent 重新核对。")
+    if sync.get("sync_diagnostics"):
+        summary.append("Jira 同步待办未能完整读取。")
+    elif sync.get("sync_actions"):
+        summary.append("仍有 Jira 协作事项待核对，详见同步待办。")
+    return {"summary": summary}
 
 
 def cmd_next(args):
@@ -687,10 +751,11 @@ def cmd_next(args):
     from workflow import external_sync, repair_delivery
     task = require(args.dir, args.issue_key)
     if task.get("archive_ref"):
+        sync = external_sync.safe_actions(args.dir, task)
         print(json.dumps({"issue_key": task["issue_key"], "run_id": task["run_id"],
             "advance_ready": False, "next_stage": None, "archive_ref": task["archive_ref"],
             "guidance": "核实持久归档与新增成果；回读 cleanup-plan，确认后执行 clean",
-            **external_sync.safe_actions(args.dir, task)}, ensure_ascii=False, indent=2))
+            "progress": progress_view(args.dir, task, sync), **sync}, ensure_ascii=False, indent=2))
         return 0
     index = STAGES.index(task["stage"])
     target = STAGES[index + 1] if index + 1 < len(STAGES) else None
@@ -706,6 +771,7 @@ def cmd_next(args):
     current = quality.report(quality.load(args.dir, task), rules, quality.context(args.dir, task), base=args.dir, task=task) if quality.enabled(task, rules) else {}
     points = rules.get("stage_checkpoints", {}).get(target, []) if current else []
     guidance, guidance_warnings = _next_guidance(args.dir, task)
+    sync = external_sync.safe_actions(args.dir, task, current)
     payload = {"issue_key": task["issue_key"], "run_id": task["run_id"], "stage": task["stage"],
                       "next_stage": target, "advance_ready": bool(target and not blockers),
                       "blockers": blockers, "diagnostics": diagnostic.getvalue().splitlines(),
@@ -713,7 +779,7 @@ def cmd_next(args):
                       "guidance_warnings": guidance_warnings,
                       "checkpoints": {p: current["checkpoints"][p] for p in points},
                       "publications": current.get("publications", {}),
-                      **external_sync.safe_actions(args.dir, task, current),
+                      "progress": progress_view(args.dir, task, sync), **sync,
                       "continuity": "在现有授权内连续完成可执行步骤；只为缺少事实、必要人工决定、权限不足或外部写结果不明暂停。"}
     withdrawn = task_store.withdrawn_repositories(task)
     if withdrawn:

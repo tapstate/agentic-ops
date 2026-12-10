@@ -211,7 +211,7 @@ python3 <product-root>/workflow/station-clean.py --dir <station> --cancel --oper
 
 ## 完成预检与等待合并
 
-`task.py next` 在 `ci_validation` 阶段同时核对源码洁净、登记工作分支、最终候选的合并 PR 事实、质量验收、CI 和有效方案授权。多个仓库缺失合并事实时一次列出 `awaiting_merge`，`advance_ready` 为 false；PR Ready 表示所有目标 PR 已推进 GitHub Ready for review 并回读确认，不表示已经合并。合并仍需独立明确授权。收到已合并消息后回读全部 PR 并记录当前候选交付，`next` 随现有完成预检返回 verify_merge、resolve_delivery_blockers 或 sync_jira_then_complete；completed 后返回 cleanup_preflight，不继续机械提示等待合并。先处理 Jira 字段、已映射状态和持久材料，再本地完成并预检清理。外部未知结果先回读，明确未执行的非依赖同步项如实交接；本地完成不等于 Jira 已同步。
+`task.py next` 在 `ci_validation` 阶段同时核对源码洁净、登记工作分支、最终候选的合并 PR 事实、质量验收、CI 和有效方案授权。多个仓库缺失合并事实时一次列出 `awaiting_merge`，`advance_ready` 为 false；PR Ready 表示所有目标 PR 已推进 GitHub Ready for review 并回读确认，不表示已经合并。合并仍需独立明确授权。跟进或恢复时回读全部 PR，确认合并后记录当前候选交付。`next` 随现有完成预检返回 verify_merge、resolve_delivery_blockers 或 sync_jira_then_complete；completed 后返回 cleanup_preflight，不继续机械提示等待合并。先处理 Jira 字段、已映射状态和持久材料，再本地完成并预检清理。外部未知结果先回读，明确未执行的非依赖同步项如实交接；本地完成不等于 Jira 已同步。
 
 预检不写任务、处置或完成证据。`advance` 使用完成判定，清理任务不执行交付验收，并在工位锁内重读当前任务及源码后核验；此前的成功预检不能作为放行令牌。完成写入时才记录最终处置，已有完成凭证的恢复与释放继续核验冻结候选，不重复要求已撤销的实施授权。
 
