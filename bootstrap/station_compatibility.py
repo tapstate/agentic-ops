@@ -25,6 +25,7 @@ from workflow import station_context
 
 MANIFEST_PATH = "contracts/station-state-compatibility.json"
 WITHDRAWAL_STATE_EPOCH = 40
+RETAINED_WITHDRAWAL_STATE_EPOCH = 41
 
 
 def validate_manifest(document, label):
@@ -91,13 +92,14 @@ def check_upgrade(product_root, current_ref, target_ref, operation="update"):
         return []
     stations = load_station_registry(product_root, required=True)
     withdrawal_rollback = operation == "rollback" and after < WITHDRAWAL_STATE_EPOCH <= before
+    retained_rollback = operation == "rollback" and after < RETAINED_WITHDRAWAL_STATE_EPOCH <= before
     if target.get("validation") == "feature":
-        if withdrawal_rollback:
+        if withdrawal_rollback or retained_rollback:
             from workflow import station_replan
             blockers = []
             for station in stations:
                 try:
-                    problem = station_replan.rollback_problem(station, product_root)
+                    problem = station_replan.rollback_problem(station, product_root, retained_only=not withdrawal_rollback)
                 except (OSError, KeyError, TypeError, ValueError) as error:
                     problem = "无法核实工位回退兼容性：%s" % error
                 if problem:

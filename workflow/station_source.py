@@ -396,6 +396,19 @@ def require_ready_source(station, task, name):
         require_clean(path)
 
 
+def withdrawn_checkout_matches(state, entry, withdrawal):
+    """撤回后仅接受冻结检出或撤回时已核实保全的同一检出。"""
+    if state["dirty"]:
+        return False
+    if state["head"] == entry["commit_sha"]:
+        return state["branch"] in (baseline_branch(entry) or "", withdrawal["binding"]["work_branch"])
+    saved = withdrawal.get("source", {})
+    return (state["branch"] == saved.get("branch") == withdrawal["binding"]["work_branch"]
+            and state["head"] == saved.get("head")
+            and (state["head"] == withdrawal.get("remote_head")
+                 or any(state["head"] == row["head"] for row in withdrawal.get("pull_requests", []))))
+
+
 def readiness_snapshot(station, task):
     """只读核对 B/W/T；远端查询结果必须与已下载对象一致。"""
     value = task["engineering_baseline"]
@@ -411,11 +424,12 @@ def readiness_snapshot(station, task):
         # ignored 内容不是源码准入失败条件；退出时逐项展示并确认保全/清理。
         entry = value["repositories"][name]
         binding = task["task_repositories"].get(name)
+        if name in withdrawn:
+            if not withdrawn_checkout_matches(state, entry, withdrawn[name]):
+                raise ValueError("已撤回仓检出偏离冻结基线及已核实保全的现场：" + name)
+            continue
         if not binding:
-            permitted = {baseline_branch(entry) or ""}
-            if name in withdrawn:
-                permitted.add(withdrawn[name]["binding"]["work_branch"])
-            if state["head"] != entry["commit_sha"] or state["branch"] not in permitted:
+            if state["head"] != entry["commit_sha"] or state["branch"] != (baseline_branch(entry) or ""):
                 raise ValueError("配套仓偏离冻结基线：" + name)
             continue
         if state["branch"] != binding["work_branch"]:
