@@ -105,17 +105,23 @@ def prepare(base, task, supplied):
         branch = source.git(path, 'branch', '--show-current').stdout.strip()
         head = source.git(path, 'rev-parse', 'HEAD').stdout.strip()
         if name in withdrawn or (name in restored and not binding):
-            if head != entry['commit_sha']:
-                raise ValueError('已撤回仓出现新的本地提交，先核实保全：' + name)
-            fetch_handoff_commit(entry['origin'], head)
             if name in withdrawn:
                 history = withdrawn[name]
+                state = {'head': head, 'branch': branch, 'dirty': False}
+                if not source.withdrawn_checkout_matches(state, entry, history):
+                    raise ValueError('已撤回仓检出偏离冻结基线及已核实保全的现场：' + name)
+                if head != entry['commit_sha']:
+                    pr = next((candidate for candidate in history['pull_requests'] if candidate['head'] == head), None)
+                    fetch_handoff_commit(entry['origin'], head, 'refs/pull/%s/head' % pr['number'] if pr else None)
                 row.update(disposition='withdrawn', decision_ref=history['decision_ref'],
                            work_branch=history['binding']['work_branch'], target_branch=history['binding']['target_branch'],
                            remote_head=history['remote_head'],
                            pull_requests=history['pull_requests'], owner=history['owner'], handoff_ref=history['handoff_ref'])
             else:
+                if head != entry['commit_sha']:
+                    raise ValueError('已撤回仓出现新的本地提交，先核实保全：' + name)
                 row = dict(restored[name])
+            fetch_handoff_commit(entry['origin'], entry['commit_sha'])
             row['jira_test_keys'] = withdrawn_tests.get(name, [])
             repositories[name] = row
             continue

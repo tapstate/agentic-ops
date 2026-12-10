@@ -13,7 +13,7 @@ from workflow import station_operation as operations, station_source as source, 
 STAGES = ("design_review", "implementation", "pr_review", "ci_validation")
 
 
-def rollback_problem(base, product_root):
+def rollback_problem(base, product_root, *, retained_only=False):
     """读取跨撤回代际回退所需事实，调用端持有产品切换独占租约。"""
     from workflow import station_context, task_handoff
 
@@ -22,6 +22,17 @@ def rollback_problem(base, product_root):
         raise ValueError("登记工位的产品绑定不一致")
     operation = operations.read(base)
     task = task_store.read_current(base)["current"]
+    if retained_only:
+        if task is None:
+            return None
+        entries = task["engineering_baseline"]["repositories"]
+        withdrawn = task_store.withdrawn_repositories(task)
+        if operation and operation["kind"] == "replan" and operation["status"] != "done":
+            withdrawn.update(operation["request"].get("prepared", {}).get("withdrawn", {}))
+        for name, row in withdrawn.items():
+            if row["source"]["head"] != entries[name]["commit_sha"]:
+                return "当前任务 %s 撤回仓 %s 保留了非基线检出" % (task["issue_key"], name)
+        return None
     if operation and operation["status"] != "done" and operation["kind"] == "replan":
         if operation["request"].get("prepared", {}).get("withdrawn"):
             return "撤回操作 %s 尚未完成" % operation["operation_id"]
@@ -146,12 +157,8 @@ def prepare_withdrawal(base, task, name, request, state, remote):
     binding = task["task_repositories"][name]
     entry = task["engineering_baseline"]["repositories"][name]
     path = source.repository_path(base, name)
-    if (state["dirty"] or state["head"] != entry["commit_sha"]
-            or state["branch"] not in (binding["work_branch"], source.baseline_branch(entry) or "")):
-        raise ValueError("撤回前须保全本地成果，并将洁净工作树核对到冻结基线：" + name)
-    ref = source.git(path, "rev-parse", "--verify", "--quiet", "refs/heads/" + binding["work_branch"], check=False)
-    if ref.returncode not in (0, 1) or (ref.returncode == 0 and ref.stdout.strip() != entry["commit_sha"]):
-        raise ValueError("登记工作分支仍含不同提交，先核实与保全：" + name)
+    if state["dirty"] or state["branch"] not in (binding["work_branch"], source.baseline_branch(entry) or ""):
+        raise ValueError("撤回需要洁净的冻结基线或已登记工作分支：" + name)
     if binding["deliveries"] or (binding.get("observation") or {}).get("follow_up_after_pr"):
         raise ValueError("仓库有已登记交付或待补修，不能撤回：" + name)
     if not isinstance(request, dict) or not {"readback"} <= set(request) <= {"readback", "owner", "handoff_ref"}:
@@ -159,6 +166,13 @@ def prepare_withdrawal(base, task, name, request, state, remote):
     prs = withdrawal_readback(path, name, binding, request["readback"])
     if any(row["state"] == "OPEN" and row["head"] != remote for row in prs):
         raise ValueError("开放 PR Head 与登记远端工作分支不一致：" + name)
+    preserved = {entry["commit_sha"], remote} | {row["head"] for row in prs}
+    ref = source.git(path, "rev-parse", "--verify", "--quiet", "refs/heads/" + binding["work_branch"], check=False)
+    if ref.returncode not in (0, 1) or (ref.returncode == 0 and ref.stdout.strip() not in preserved):
+        raise ValueError("登记工作分支含未核实保全的提交：" + name)
+    if (state["head"] != entry["commit_sha"]
+            and (state["branch"] != binding["work_branch"] or state["head"] not in preserved)):
+        raise ValueError("撤回前须核实当前检出已保全为同仓工作分支或 PR 的远端提交：" + name)
     pending_pr = any(row["state"] == "OPEN" or row["head"] != entry["commit_sha"] for row in prs)
     if pending_pr or (remote is not None and remote != entry["commit_sha"]) or "owner" in request or "handoff_ref" in request:
         baseline.text(request.get("owner"), "撤回仓后续责任人")
@@ -269,7 +283,7 @@ def prepare(base, issue, run_id, request, *, prepared_at=None):
         raise ValueError("补修必须引用已登记仓库并声明 reuse 或 new_branch")
     withdrawals = request.get("withdrawals", {})
     if not isinstance(withdrawals, dict):
-        raise ValueError("withdrawals 须按已登记的可选仓提供撤回事实")
+        raise ValueError("withdrawals 须按已登记的任务仓提供撤回事实")
     if not request["facts"] and not request["repositories"] and not request["additions"] and not follow_up and not withdrawals:
         raise ValueError("返工请求没有任何变更")
     if not set(request["repositories"]) <= set(task["task_repositories"]):
@@ -282,10 +296,10 @@ def prepare(base, issue, run_id, request, *, prepared_at=None):
     if not set(additions) <= set(profile.get("optional_repositories", [])) or set(additions) & set(task["engineering_baseline"]["repositories"]):
         raise ValueError("只能增加 Profile 明确允许且尚未冻结的可选仓")
     all_names = set(task["task_repositories"]) | set(additions)
-    if (not set(withdrawals) <= set(profile.get("optional_repositories", [])) & set(task["task_repositories"])
+    if (not set(withdrawals) <= set(task["task_repositories"])
             or set(withdrawals) & (set(request["repositories"]) | set(follow_up))
             or (withdrawals and not all_names - withdrawals.keys())):
-        raise ValueError("仅可撤回已登记的可选仓，须保留当前任务仓，且不得同时修订或补修待撤仓")
+        raise ValueError("仅可撤回已登记的任务仓，须保留当前任务仓，且不得同时修订或补修待撤仓")
     impact = request["impact"]
     impact_fields = {"repositories", "items", "rationale"}
     if not impact_fields <= set(impact) <= impact_fields | {"cross_repository_checks", "replacement_checks"}:

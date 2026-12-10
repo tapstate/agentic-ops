@@ -833,6 +833,93 @@ class StationTests(unittest.TestCase):
         self.assertEqual(handoff["repositories"][optional], second_handoff["repositories"][optional])
         self.assertEqual(continuations[optional], task_handoff.continuation_input(second_handoff)[optional])
 
+    def test_replan_withdraws_required_connector_without_changing_its_checkout(self):
+        from workflow import pr_ready, quality, station_replan, station_source, task_handoff, verification
+
+        self.prepare_engineering(count=3)
+        main, connector = "tapdata/tapdata", "tapdata/tapdata-connectors"
+        remote = self.root / "connectors.git"
+        self.git(self.root, "clone", "--bare", str(self.seed), str(remote))
+        catalog_path = self.product / "projects/tapdata/repositories.json"
+        catalog = json.loads(catalog_path.read_text())
+        catalog["repositories"][connector]["origin"] = str(remote)
+        self.write(catalog_path, catalog)
+        task = self.takeover()
+        issue, run = task["issue_key"], task["run_id"]
+        for index, name in enumerate((main, connector)):
+            station.scope_change(self.ws, issue, run, task["_revision"], "op-required-withdraw-scope-%s" % index,
+                                 name, None, "develop", ["file.txt"], "fixture:test")
+            task = task_store.read_task(self.ws)
+        task["stage"] = "implementation"
+        task_store.write_task(self.ws, task)
+        task = task_store.read_task(self.ws)
+        binding = task["task_repositories"][connector]
+        branch = binding["work_branch"]
+        path = station_source.repository_path(self.ws, connector)
+        (path / "file.txt").write_text("connector candidate\n")
+        self.git(path, "commit", "-am", "candidate")
+        head = self.git(path, "rev-parse", "HEAD")
+        self.git(path, "push", str(remote), "HEAD:refs/pull/1054/head")
+        readback = {"repository": connector, "head_repository": connector, "head_branch": branch,
+                    "complete": True, "source_ref": "fixture:closed-pr", "observed_at": "2026-11-01T03:00:00+00:00",
+                    "pull_requests": [{"number": 1054, "head": head, "target_branch": "develop",
+                                       "state": "CLOSED", "merged": False}]}
+        request = {"reason": "撤回无关连接器", "facts": {}, "repositories": {}, "additions": {},
+                   "withdrawals": {connector: {"readback": readback, "owner": "tester",
+                                               "handoff_ref": "fixture:handoff"}},
+                   "impact": {"repositories": [connector], "items": [], "rationale": "主仓验证不使用该候选"}}
+        initial = self.git(path, "show-ref")
+        original_readback = readback["pull_requests"]
+        readback["pull_requests"] = []
+        with self.assertRaisesRegex(ValueError, "未核实保全"):
+            station_replan.prepare(self.ws, issue, run, request)
+        readback["pull_requests"] = original_readback
+        (path / "file.txt").write_text("unsaved changes\n")
+        with self.assertRaisesRegex(ValueError, "需要洁净"):
+            station_replan.prepare(self.ws, issue, run, request)
+        self.git(path, "restore", "file.txt")
+        prepared = station_replan.prepare(self.ws, issue, run, request)
+        args = (self.ws, issue, run, task["_revision"], "op-withdraw-required", prepared, "fixture:scope")
+        self.assertIsNone(station_replan.rollback_problem(self.ws, self.product, retained_only=True))
+        self.assertEqual("awaiting_withdrawal_readback", station_replan.apply(*args)["phase"])
+        self.assertIn(connector, station_replan.rollback_problem(self.ws, self.product, retained_only=True))
+        latest = dict(readback, observed_at=datetime.now(timezone.utc).isoformat())
+        station_replan.apply(*args, {connector: latest})
+
+        current = task_store.read_task(self.ws)
+        self.assertEqual(run, current["run_id"])
+        self.assertEqual(task["engineering_baseline"], current["engineering_baseline"])
+        self.assertEqual({main}, set(current["task_repositories"]))
+        self.assertIn(connector, station_replan.rollback_problem(self.ws, self.product, retained_only=True))
+        with task_store.task_state_lock(self.ws):
+            readiness = station_source.prepare_readiness(self.ws, current)
+        self.assertEqual({main}, set(readiness["fetches"]))
+        ctx = quality.context(self.ws, current)
+        self.assertEqual([main + " 缺少 source_sync 验证材料"], verification.problems({}, ctx, ["source_sync"]))
+        submission = task_store.interaction_path(self.ws, issue, run, "pr-ready-input.json")
+        self.write(submission, {"schema_version": 1, "issue_key": issue, "run_id": run,
+                                "pull_requests": [{"repository": connector, "number": 1054}]})
+        self.assertEqual([], pr_ready.submission_input(self.ws, current)["pull_requests"])
+        current["stage"] = "ci_validation"
+        with mock.patch.object(task_checks, "check_advance", return_value=[]):
+            completion = station.evaluate_completion(self.ws, current)
+        self.assertTrue(completion["ready"], completion["problems"])
+        self.assertEqual("withdrawn", completion["proof"]["dispositions"][connector])
+        packet = task_handoff.prepare(self.ws, current,
+            {key: "fixture" for key in ("plan", "progress", "remaining", "environment")})["packet"]
+        row = packet["repositories"][connector]
+        self.assertEqual("withdrawn", row["disposition"])
+        self.assertEqual({"baseline_sha": row["baseline_sha"]}, task_handoff.continuation_input(packet)[connector])
+        self.assertEqual(initial, self.git(path, "show-ref"))
+        self.assertEqual(branch, self.git(path, "branch", "--show-current"))
+        self.assertEqual(head, self.git(path, "rev-parse", "HEAD"))
+        self.assertEqual("connector candidate\n", (path / "file.txt").read_text())
+        self.git(path, "commit", "--allow-empty", "-m", "unverified drift")
+        with self.assertRaisesRegex(ValueError, "已撤回仓检出偏离"):
+            station_source.readiness_snapshot(self.ws, current)
+        with mock.patch.object(task_checks, "check_advance", return_value=[]):
+            self.assertFalse(station.evaluate_completion(self.ws, current)["ready"])
+
     def test_withdrawal_archive_preserves_independent_target_without_pr(self):
         from workflow import station_replan, task_handoff
 

@@ -219,13 +219,13 @@ python3 <product-root>/workflow/station-clean.py --dir <station> --cancel --oper
 
 发现 Draft PR 的方向或验收方案需要调整时，先保留当前源码和 PR。准备单个 JSON 输入，包含 `reason`、`facts`、`repositories`、`additions`、`impact`：facts 只更新项目声明的方案字段；repositories 按已登记仓库列出 scope 数组和 verification；additions 另需 ref_name 与 commit_sha，只能选择 Profile 的可选仓。impact 包含受影响 repositories、质量 items 引用和 rationale，必须覆盖受影响仓库的已登记检查项。
 
-撤回可选仓沿同一入口。`withdrawals` 以仓库 ID 为键，每项包含 `readback`。有远端成果时同时填 `owner` 和 `handoff_ref`。回读包含 `repository`、`head_repository`、`head_branch`、`complete: true`、`source_ref`、带时区的 `observed_at` 以及 `pull_requests`。按同仓工作分支回读所有状态并核验已登记 PR 后才填 `complete: true`。PR 条目包含 `number`、完整 `head`、`target_branch`、`state` 和实际 `merged` 布尔值。申请撤回时 `state` 必须为 `OPEN` 或 `CLOSED` 且 `merged` 为 `false`。`impact` 同时列出受影响的消费仓及检查项，原跨仓验收改为独立验证时在 `cross_repository_checks` 显式传空数组。受影响的检查项按[执行与回读证据合同](quality-checkpoints.md#检查项执行及决定)登记新范围的实际执行或回读结果。同步修订 `facts` 中涉及该仓的验证计划。
+撤回已登记任务仓沿同一入口。待撤仓须满足[撤回与成果保全条件](../architecture/single-task-station.md#同周期方案修订)。`withdrawals` 以仓库 ID 为键，每项包含 `readback`。有远端成果时同时填 `owner` 和 `handoff_ref`。回读包含 `repository`、`head_repository`、`head_branch`、`complete: true`、`source_ref`、带时区的 `observed_at` 以及 `pull_requests`。按同仓工作分支回读所有状态并核验已登记 PR 后才填 `complete: true`。PR 条目包含 `number`、完整 `head`、`target_branch`、`state` 和实际 `merged` 布尔值。申请撤回时 `state` 必须为 `OPEN` 或 `CLOSED` 且 `merged` 为 `false`。`impact` 同时列出受影响的消费仓及检查项，原跨仓验收改为独立验证时在 `cross_repository_checks` 显式传空数组。受影响的检查项按[执行与回读证据合同](quality-checkpoints.md#检查项执行及决定)登记新范围的实际执行或回读结果。同步修订 `facts` 中涉及该仓的验证计划。
 
 撤回联合检查的执行仓时，在 `impact.replacement_checks` 中将原检查项 ID 映射到保留仓的替代检查项 ID 数组。提前登记这些修复后检查项，将它们及相关仓库列入本次影响范围，覆盖原联合验收涉及的保留仓。仍需跨仓运行的替代项沿用 `cross_repository_checks` 声明新依赖。
 
 确认方案后先运行一次 `apply`，完成增仓、补修等本地准备。含撤回的操作会返回 `phase: awaiting_withdrawal_readback` 和 `withdrawal_readback_after`，此时退出码为 2，当前任务仍使用原方案。随后用原生工具重新回读同一批 GitHub 对象，沿用相同的操作编号、准备材料和确认引用，再运行 `apply --withdrawal-readback <latest.json>`，提供 `{仓库 ID: readback}`。`observed_at` 须晚于 `withdrawal_readback_after`。绑定对象、PR 状态或远端事实变化时保全现场，取消未生效操作后重新准备。
 
-若上一次提交中断，沿原操作运行 `apply`。程序发现当前任务尚未更新时会给出新的回读时间边界，收到该边界后重新取证再提交。当前任务已更新时继续补齐回执，确认回读当前任务后记录新范围的证据起点。回执完成后按新范围执行或取证。撤回后沿相同阶段核对当前任务仓，`quality.py status` 和 `task.py next` 显示已撤回仓库。跨工位接续时在接管输入中选择接续材料所列的配套可选仓，使用导出的 `baseline_sha` 固定源码。源代码、GitHub 分支、PR 和验证历史仍按[工位合同](../architecture/single-task-station.md#同周期方案修订)独立保全。
+若上一次提交中断，沿原操作运行 `apply`。程序发现当前任务尚未更新时会给出新的回读时间边界，收到该边界后重新取证再提交。当前任务已更新时继续补齐回执，确认回读当前任务后记录新范围的证据起点。回执完成后按新范围执行或取证。撤回后沿相同阶段核对当前任务仓，`quality.py status` 和 `task.py next` 显示已撤回仓库。跨工位接续时使用导出的 `baseline_sha` 固定配套源码。接续材料涉及 Profile 可选仓时，在接管输入中选择该仓。源代码、GitHub 分支、PR 和验证历史仍按[工位合同](../architecture/single-task-station.md#同周期方案修订)独立保全。
 
 部分合并后需回到已交付仓补修时，在同一请求增加可选 `follow_up`，按仓库选择 `reuse` 或 `new_branch`，并在影响范围覆盖补修及受影响的消费仓。prepare 核对原合并候选和远端未交付成果。新分支沿原候选创建并受控回读，后续按既有规则同步目标来源。apply 保留旧交付，清除该仓当前 PR/CI 绑定，显式留下待补修状态。发现方案或验收变化时一起提交，复用一次已有返工决定。确需联合验证的修复后检查项通过 `impact.cross_repository_checks` 登记对应仓库集合，执行证据以 `dependency_revisions` 记录实际受测的完整提交 SHA；任一关联仓提交变化后，补验该组合。未合并的补修 PR 被关闭或替换后，按新候选重新记录 PR 和证据。
 
