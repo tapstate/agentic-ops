@@ -237,12 +237,14 @@ def check_snapshot(base, issue_key, snapshot):
     }
     summaries = {}
     if (rules.get("verification_plan") or {}).get("case_coverage"):
-        from bootstrap.product_version import describe
+        from bootstrap.product_version import describe, verified_ancestor
         from workflow import project_rules, test_coverage
         try:
-            version = describe(project_rules.product_root_from_station(base))
+            product = project_rules.product_root_from_station(base)
+            version = describe(product)
             publication, summaries = test_coverage.publication_problems(
-                submission_task, packet, model, context, rules, version, linked_tests=linked_tests)
+                submission_task, packet, model, context, rules, version, linked_tests=linked_tests,
+                historical_version=lambda stamp: verified_ancestor(product, stamp))
         except (ValueError, OSError) as error:
             publication = ["PR 测试总结无法核验：" + str(error)]
         groups["pr_publication"] = publication

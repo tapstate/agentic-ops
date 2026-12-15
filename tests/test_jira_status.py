@@ -460,6 +460,69 @@ class JiraStatusTests(unittest.TestCase):
         jira_status.complete(self.base, "TAP-123", "takeover", "unknown", snapshot, "timeout")
         self.assertEqual(jira_status.prepare(self.base, "TAP-123", "takeover", snapshot)["outcome"], "unknown")
 
+    def test_takeover_uses_only_current_transition_form(self):
+        snapshot = self.snapshot()
+        snapshot["transitions"].append({"id": "551", "to": {"name": "Canceled"}, "fields": {
+            "summary": {"required": True, "name": "Summary", "schema": {"type": "string"}}}})
+        snapshot["issue"]["fields"]["summary"] = "Existing issue title"
+        result = jira_status.prepare(self.base, "TAP-123", "takeover", snapshot, "op-scoped-takeover")
+        self.assertEqual(result["outcome"], "ready", result)
+        self.assertNotIn("summary", result["decision_packet"]["pending"])
+
+    def test_transition_field_confirmation_and_write_reuse_its_own_form(self):
+        from workflow import jira_collect
+        snap = self.snapshot()
+        assignee = {"accountId": "u-1"}
+        snap["transitions"][0]["fields"] = {"assignee": {"required": True, "schema": {"type": "user"}}}
+        snap["transitions"].append({"id": "551", "to": {"name": "Canceled"}, "fields": {
+            "summary": {"required": True, "schema": {"type": "string"}},
+            "assignee": {"schema": {"type": "array"}}}})
+        snap["issue"]["fields"]["summary"] = "Existing title"
+        proposals = {"assignee": assignee}
+        initial = jira_collect.collect(self.base, self.task, "intake", snap, proposals, trigger="takeover")
+        self.assertEqual(initial["pending"], ["assignee"])
+        digests = {"assignee": initial["fields"]["assignee"]["digest"]}
+        proof = {"actor": "u-1", "source": "user_message", "reference": "fixture:confirm", "at": "2026-01-01T00:00:00Z"}
+        result = jira_collect.confirm(self.base, self.task["issue_key"], self.task["run_id"], "intake",
+                                      snap, proposals, digests, proof, trigger="takeover")
+        self.assertEqual(result["confirmed"], ["assignee"])
+        prepared = jira_collect.prepare_fields(self.base, self.task, "intake", {
+            "snapshot": snap, "proposals": proposals, "trigger": "takeover", "operation_id": "op-test-confirmed-assignee"})
+        self.assertEqual(prepared["fields"], proposals)
+
+    def test_submission_reuses_only_the_current_verified_original_pr_url(self):
+        from workflow import pr_ready
+        self.task.update(task_class="defect_fix", stage="ci_validation")
+        self.task["facts"]["issue_version_plan"] = {"sequential_delivery": True}
+        self.task["repositories"] = [{"repository": "tapdata/tapdata", "pull_request": "76"}]
+        save_station_task(self.base, self.task)
+        snapshot = self.snapshot("Tests Passed")
+        url = "https://github.com/tapdata/tapdata/pull/76"
+        field = "customfield_10372"
+        snapshot["issue"]["fields"].update({field: url, "fixVersions": []})
+        snapshot["transitions"] = [{"id": "131", "to": {"name": "Pull Request Submitted"}, "fields": {
+            field: {"name": "Original PR URL", "schema": {"type": "string"}},
+            "fixVersions": {"name": "Fix Version", "schema": {"type": "array"}}}}]
+        packet = {"pull_requests": [{"repository": "tapdata/tapdata", "url": url, "source_ref": "fixture:github/pr"}]}
+        operation = "op-current-original-pr"
+        with (mock.patch.object(jira_status, "delivery_ready", return_value=(True, [])),
+              mock.patch.object(pr_ready, "submission_input", return_value=packet),
+              mock.patch.object(pr_ready, "submission_status") as status):
+            status.return_value = [{"confirmed": False}]
+            result = jira_status.prepare(self.base, "TAP-123", "pr_submitted", snapshot, operation)
+            self.assertEqual(result["blocking_pending"], [field])
+            status.return_value = [{"confirmed": True}]
+            snapshot["issue"]["fields"][field] = url + "0"
+            result = jira_status.prepare(self.base, "TAP-123", "pr_submitted", snapshot, operation)
+            self.assertEqual(result["blocking_pending"], [field])
+            snapshot["issue"]["fields"][field] = url
+            result = jira_status.prepare(self.base, "TAP-123", "pr_submitted", snapshot, operation)
+            self.assertEqual(result["outcome"], "ready")
+            self.assertEqual(result["reused_facts"], {field: "fixture:github/pr"})
+            alternate = dict(self.task, repositories=self.task["repositories"] + [
+                {"repository": "tapdata/tapdata-web", "pull_request": "77"}])
+            self.assertEqual(jira_status.verified_original_pr(self.base, alternate, result["decision_packet"]["fields"]), {})
+
     def test_story_tests_passed_requires_quality_and_own_fields(self):
         snapshot = self.feature_snapshot()
         self.task["stage"] = "ci_validation"
@@ -578,8 +641,8 @@ class JiraStatusTests(unittest.TestCase):
         self.task["stage"] = "ci_validation"
         save_station_task(self.base, self.task)
         snapshot = self.snapshot(status="In Progress")
-        snapshot["transitions"] = [{"id": "501", "name": "Tests Pass",
-                                    "to": {"id": "30", "name": "Tests Passed"}, "fields": {}}]
+        snapshot["transitions"] = [{"id": "111", "name": "Tests Pass",
+                                    "to": {"id": "10038", "name": "Tests Passed"}, "fields": {}}]
         with mock.patch.object(jira_status, "tests_passed_ready",
                                return_value=(False, "quality_not_verified", ["Q4 尚未通过"], [])):
             blocked = jira_status.prepare(self.base, "TAP-123", "tests_passed", snapshot)
@@ -587,7 +650,7 @@ class JiraStatusTests(unittest.TestCase):
         with mock.patch.object(jira_status, "tests_passed_ready", return_value=(True, "", [], [])):
             ready = jira_status.prepare(self.base, "TAP-123", "tests_passed", snapshot)
         self.assertEqual(ready["outcome"], "ready")
-        self.assertEqual(ready["transition_id"], "501")
+        self.assertEqual(ready["transition_id"], "111")
         self.assertEqual(len(ready["preflight_history"]), 1)
         self.assertIn("issue_analysis", {item["mapping"] for item in ready["field_plan"]})
 
@@ -1175,7 +1238,7 @@ class TerminalStatusTests(unittest.TestCase):
 
     def prepare(self):
         # 本组只验证恢复边界；表单采集由原有 collect 回归覆盖。
-        with mock.patch("workflow.jira_collect.collect", return_value={"pending": [], "unknown": []}):
+        with mock.patch("workflow.jira_collect.collect", return_value={"pending": [], "unknown": [], "fields": {}}):
             return jira_status.prepare(self.base, "TAP-123", "takeover", self.snapshot(), "op-original-takeover")
 
     def test_completed_original_transition_can_read_back_not_prepare(self):
@@ -1366,6 +1429,18 @@ class AcceptedITTests(unittest.TestCase):
         self.assertTrue(self.accepted())
         self.assertTrue(jira_tests.linked_tests(self.doc, 'TAP-123', self.rules)[0])
 
+    def test_expected_baseline_failure_does_not_replace_or_invalidate_candidate_pass(self):
+        baseline = copy.deepcopy(self.report['items']['it'])
+        baseline['plan'].update(timing='before_fix', expected_result='FAIL')
+        self.report['items']['baseline'] = baseline
+        due = self.report['checkpoints']['q4-acceptance']['due']
+        due.insert(0, 'baseline')
+        self.assertTrue(self.accepted())
+        self.report['items']['it']['decision_valid'] = False
+        self.assertFalse(self.accepted())
+        due.remove('it')
+        self.assertFalse(self.accepted())
+
     def test_mixed_unit_and_integration_acceptance(self):
         self.report['items']['integration'] = copy.deepcopy(self.report['items']['it'])
         self.report['items']['integration']['plan']['method'] = 'integration'
@@ -1433,6 +1508,17 @@ class AcceptedITTests(unittest.TestCase):
                     'key': 'TAP-456', 'fields': {'issuetype': {'name': 'Test'}}}}]):
                 self.doc['issue']['fields']['issuelinks'] = links
                 self.assertTrue(jira_tests.acceptance_tests('.', task, self.doc, self.rules)[0])
+            related = {'type': {'outward': 'relates to'}, 'outwardIssue': {
+                'key': 'TAP-456', 'fields': {'issuetype': {'name': 'Story'}}}}
+            self.doc['issue']['fields']['issuelinks'] = [related]
+            self.assertEqual(([], [], []), jira_tests.acceptance_tests('.', task, self.doc, self.rules))
+            for missing in ('key', 'fields'):
+                broken = copy.deepcopy(related)
+                del broken['outwardIssue'][missing]
+                self.doc['issue']['fields']['issuelinks'] = [broken]
+                self.assertTrue(jira_tests.acceptance_tests('.', task, self.doc, self.rules)[0])
+            self.doc['issue']['fields']['issuelinks'] = [{'type': related['type']}]
+            self.assertTrue(jira_tests.acceptance_tests('.', task, self.doc, self.rules)[0])
 
 
 

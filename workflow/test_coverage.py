@@ -290,7 +290,7 @@ def observation(row):
         return False
 
 
-def publication_problems(task, packet, model, ctx, rules, version, *, linked_tests=()):
+def publication_problems(task, packet, model, ctx, rules, version, *, linked_tests=(), historical_version=None):
     contract = rules.get('verification_plan') or {}
     config = contract.get('case_coverage')
     if not config:
@@ -334,10 +334,16 @@ def publication_problems(task, packet, model, ctx, rules, version, *, linked_tes
                 or pr.get('headRefOid') != ctx['repositories'][name]['live_revision']
                 or pr.get('state') != 'OPEN' or not observation(pr)):
             errors.append(name + ' 缺少当前 PR 身份、Head、OPEN 及来源时间回读')
-        content, _, footer = expected.rpartition('\n\n---\n\n')
         body = visible(pr.get('body'))
+        content, _, footer = expected.rpartition('\n\n---\n\n')
+        versions = re.findall(r'^AgenticOps 版本 (\S+)[ \t]*$', body, re.MULTILINE)
+        published_version = version
+        if (pr.get('isDraft') is False and historical_version and len(versions) == 1
+                and versions[0] != version and historical_version(versions[0])):
+            published_version = versions[0]
+            footer = footer.removesuffix(version) + published_version
         current = content in body and footer in body and body.index(content) < body.index(footer)
-        if not current and legacy_summary(plan, material, version, model, policy, ctx=ctx, rules=rules,
+        if not current and legacy_summary(plan, material, published_version, model, policy, ctx=ctx, rules=rules,
                                           current_tests=current_tests) not in body:
             errors.append(name + ' PR 正文缺少当前测试总结或实际 AgenticOps 版本标识')
         for row in plan:

@@ -472,7 +472,7 @@ class CheckpointTests(unittest.TestCase):
             (task.cmd_block, dict(reason="old request")),
             (task.cmd_repository_add, dict(expected_revision=self.read()["_revision"], operation_id="op-stale",
                  repo="tapdata/tapdata", work_branch="fix/stale", base_branch="develop", scope="fixture", verification="test",
-                 expected_head=None, historical_base=None)),
+                 expected_head=None, existing_pr_input=None)),
             (task.cmd_repository_record, {}),
             (authorization.cmd_grant, {}), (authorization.cmd_revoke, {}),
         ]

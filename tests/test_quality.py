@@ -2377,6 +2377,9 @@ class QualityTests(unittest.TestCase):
         self.rename_acceptance_checkpoint()
         self.taptest_plan(checkpoint="acceptance")
         snapshot = self.taptest_snapshot()
+        # An existing status event may include unrelated link metadata without a type.
+        snapshot["issue"]["fields"]["issuelinks"].append({"type": {"outward": "relates to"},
+                                                       "outwardIssue": {"key": "TAP-456"}})
         self.apply("jira_status", {"snapshot": snapshot})
         self.automatic_checkpoint()
         view = self.view()
@@ -3869,6 +3872,27 @@ class TestCoverageClosureTests(unittest.TestCase):
         self.version = 'main-v1.0-3-changed'
         self.assertTrue(self.problems())
         self.assertEqual(self.head, self.material['head_revision'])
+
+    def test_only_ready_pr_can_reuse_a_verified_historical_version_with_current_summary(self):
+        prior = self.version
+        row = self.packet['pull_requests'][0]
+        self.version = 'develop-v1.0-3-87654321'
+        def problems():
+            return self.c.publication_problems(self.task, self.packet, self.model, self.ctx, self.rules,
+                                               self.version, historical_version=lambda stamp: stamp == prior)[0]
+        row['isDraft'] = True
+        self.assertTrue(problems())
+        row['isDraft'] = False
+        self.assertEqual([], problems())
+        body = row['body']
+        row['body'] = body.replace(prior, 'unknown-v1.0-2-abcdef01')
+        self.assertTrue(problems())
+        row['body'] = body.replace(self.head, 'e' * 40)
+        self.assertTrue(problems())
+        row['body'] = self.c.legacy_summary([self.row], self.material, prior)
+        self.assertEqual([], problems())
+        row['isDraft'] = True
+        self.assertTrue(problems())
 
     def test_pr_summary_does_not_render_ci_bound_to_withdrawn_repository(self):
         optional = 'tapdata/tapdata-manager'

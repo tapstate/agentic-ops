@@ -212,9 +212,10 @@ def cmd_source_readiness(args):
 def cmd_repository_add(args):
     from workflow import station
     issue = task_store.resolve_issue(args.dir, args.issue_key)
+    pull_request = project_rules.read_json_object(Path(args.existing_pr_input)) if args.existing_pr_input else None
     result = station.scope_change(args.dir, issue, args.expected_run_id,
         args.expected_revision, args.operation_id, args.repo, args.work_branch,
-        args.base_branch, [args.scope], args.verification, args.expected_head)
+        args.base_branch, [args.scope], args.verification, args.expected_head, pull_request=pull_request)
     print(json.dumps(operation_summary(result), ensure_ascii=False, indent=2))
     return 0
 
@@ -726,7 +727,7 @@ def progress_view(base, task, sync):
                     summary.append("已留存本轮修复版本的 Jira 回执；收尾时复核当前交付。")
                 if line.get("next_branch"):
                     summary.append("交付回执曾记录下一条修复线 %s；按完成预检确认能否接续。" % line["next_branch"])
-        attempts = jira_status.load_state(base, task)["attempts"]
+        attempts = jira_status.observed_attempts(base, task)
         merged = attempts.get("merged", {})
         observed = merged.get("readback_status")
         if merged.get("outcome") == "satisfied" and merged.get("reason") == "target_already_reached":
@@ -1108,6 +1109,7 @@ def main():
     add.add_argument("--operation-id", required=True)
     add.add_argument("--expected-revision", required=True, type=int)
     add.add_argument("--expected-head")
+    add.add_argument("--existing-pr-input", help="接管后才发现既有 PR 时，提供可核验的原生 PR 回读材料")
     add.add_argument("--scope", required=True)
     add.add_argument("--verification", required=True)
     add.add_argument("--dir", default=".")

@@ -256,7 +256,8 @@ def detach_preflight(product_root, station, purge=False, tree=None):
     current = task_store.read_current(station)
     if current["current"] is not None:
         raise ValueError("工位仍被任务占用，必须先归档并释放或清理，不能解绑")
-    from workflow import jira_coordination
+    from workflow import jira_backfill, jira_coordination
+    jira_backfill.require_no_pending(station)
     if jira_coordination.pending(station):
         raise ValueError("旧 Jira 协调写入结果尚未核实；清理可完成，注销前先原生回读并 coordination retire，保留恢复线索")
     from workflow import station_cleanup
@@ -308,6 +309,8 @@ def detach(product_root, station, purge=False, allow_product_lifecycle=False):
             # 注销只收尾本地空闲工位，仍核验本地执行者，不重新取得 Jira 任务。
             from workflow import execution
             execution.enter(station, coordination=False)
+            from workflow import jira_backfill
+            jira_backfill.clear(station)
             for relative in deletable:
                 tree.unlink(relative)
 
