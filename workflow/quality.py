@@ -1124,7 +1124,7 @@ def cli_report(result, *, full=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("status", "review", "apply", "validate"))
+    parser.add_argument("command", choices=("status", "review", "apply", "validate", "checklist"))
     parser.add_argument("--dir", default=".")
     parser.add_argument("--issue-key")
     parser.add_argument("--input")
@@ -1138,6 +1138,24 @@ def main():
                 raise ValueError("validate 需要 --input JSON 文件")
             validate_command(json.loads(Path(args.input).read_text(encoding="utf-8")))
             print(json.dumps({"contract_valid": True, "boundary": "仅输入格式有效；未检查任务授权、证据和门禁"}, ensure_ascii=False))
+            return 0
+        if args.command == "checklist":
+            from workflow import acceptance_checklist
+            document = project_rules.read_json_object(Path(args.input)) if args.input else {}
+            with task_store.task_state_lock(args.dir, execution=False):
+                task = task_store.read_task(args.dir, args.issue_key)
+                issue = task_store.validate_issue_key(args.issue_key) if args.issue_key else (task or {}).get("issue_key")
+                if not issue:
+                    raise ValueError("无当前 run；请指定 --issue-key")
+                if task is not None:
+                    if set(document) - {"jira"}:
+                        raise ValueError("当前任务已有 run；使用原 run 证据核验，不以外部材料覆盖当前结果")
+                    result = acceptance_checklist.managed(args.dir, task, document.get("jira"))
+                else:
+                    if not document:
+                        raise ValueError("无当前 run；请提供 Jira 和已有成果的原生回读 --input")
+                    result = acceptance_checklist.external(args.dir, issue, document)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         issue = task_store.resolve_issue(args.dir, args.issue_key)
         if args.command == "apply":

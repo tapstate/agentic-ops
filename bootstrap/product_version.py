@@ -16,6 +16,7 @@ if __name__ == "__main__" and not globals().get("_AO_PRODUCT_ENTRY"):
 
 
 import argparse
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -57,6 +58,27 @@ def describe(product_root, allow_dirty=False):
         tag = "untagged"
         count = _git(root, "rev-list", "--count", "HEAD")
     return "%s-%s-%s-%s%s" % (branch, tag, count, commit, "-dirty" if dirty else "")
+
+
+def verified_ancestor(product_root, version):
+    """Verify a published version stamp against installed Git history."""
+    if not re.fullmatch(r"[^\s]+-[0-9]+-[0-9a-f]{8,40}", version):
+        return False
+    prefix, count, short = version.rsplit("-", 2)
+    root = Path(product_root)
+    try:
+        commit = _git(root, "rev-parse", "--verify", short + "^{commit}")
+        if _git(root, "merge-base", "HEAD", commit) != commit:
+            return False
+        tag = "untagged"
+        if not prefix.endswith("-untagged"):
+            tag = _git(root, "describe", "--tags", "--abbrev=0", commit)
+        if not prefix.endswith("-" + tag) or len(prefix) <= len(tag) + 1:
+            return False
+        revision = commit if tag == "untagged" else "refs/tags/" + tag + ".." + commit
+        return _git(root, "rev-list", "--count", revision) == count
+    except ValueError:
+        return False
 
 
 def main():

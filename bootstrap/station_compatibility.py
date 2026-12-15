@@ -84,10 +84,28 @@ def load_station_registry(product_root, required=False):
     return sorted(set(stations))
 
 
+def check_jira_backfill(product_root, target_ref):
+    # 用树中路径标识版本化功能合同。旧版全局 epoch 清单仍可读取新版安装。
+    from workflow import jira_backfill
+    for contract in (jira_backfill.COMPATIBILITY_CONTRACT, jira_backfill.MERGED_CONTRACT):
+        if not (Path(product_root) / contract).is_file():
+            continue
+        tree = subprocess.run(['git', '-C', str(product_root), 'ls-tree', '--name-only', target_ref, '--', contract],
+                              capture_output=True, text=True, env=git_environment(read_only=True))
+        if tree.returncode == 0 and tree.stdout.strip() == contract:
+            continue
+        for station in load_station_registry(product_root, required=True):
+            problem = jira_backfill.rollback_problem(station, merged_only=contract == jira_backfill.MERGED_CONTRACT)
+            if problem:
+                raise ValueError('目标版本未声明 %s；产品未切换。%s：%s' % (contract, station, problem))
+
+
 def check_upgrade(product_root, current_ref, target_ref, operation="update"):
     current = manifest_at_ref(product_root, current_ref)
     target = manifest_at_ref(product_root, target_ref)
     before, after = current["station_state_epoch"], target["station_state_epoch"]
+    if (Path(product_root) / "contracts/jira-backfill-state-v1.json").is_file():
+        check_jira_backfill(product_root, target_ref)
     if before == after:
         return []
     stations = load_station_registry(product_root, required=True)

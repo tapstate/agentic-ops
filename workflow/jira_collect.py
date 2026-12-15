@@ -143,11 +143,22 @@ def valid_value(value, schema, options):
     return all(match(item, options) for item in (value if isinstance(value, list) else [value]))
 
 
-def collect(base, task, checkpoint, snapshot, proposals=None):
+def collect(base, task, checkpoint, snapshot, proposals=None, *, trigger=None):
     from workflow import jira_status
     if checkpoint not in CHECKPOINTS:
         raise ValueError("未知 Jira 采集阶段")
     issue, fields, status = jira_status.issue_from(snapshot, task["issue_key"])
+    if trigger is not None:
+        rules = jira_status.config(base, task)
+        rule = rules.get("attempts", {}).get(trigger)
+        if not rule or not jira_status.status_matches(rule, status["name"], "from"):
+            raise ValueError("当前 Jira 状态不支持本次字段确认的转换")
+        transition = jira_status.transition_for(snapshot, rule)
+        if not transition or not isinstance(transition.get("fields"), dict):
+            raise ValueError("字段确认需要当前转换的原生表单")
+        if checkpoint != jira_status.decision_checkpoint(trigger, rule):
+            raise ValueError("字段确认阶段与当前转换不符")
+        snapshot = jira_status.transition_snapshot(snapshot, transition)
     if not present(snapshot.get("source_ref")):
         raise ValueError("采集快照缺少来源")
     admission = project_rules.load_admission(station=base)
@@ -165,7 +176,8 @@ def collect(base, task, checkpoint, snapshot, proposals=None):
         after = repair_delivery.field_ids({"key": task["issue_key"], "fields": proposals}, task, "fixVersions")
         if not before <= after:
             raise ValueError("逐线交付仅追加修复版本，保留已有 fixVersions")
-    decisions = jira_status.load_state(base, task).get("decisions", {})
+    has_run = bool(task.get("run_id"))
+    decisions = jira_status.load_state(base, task).get("decisions", {}) if has_run else {}
     metadata, uses, unknown = {}, {}, []
     supplied_metadata = snapshot.get("field_metadata", {})
     if not isinstance(supplied_metadata, dict) or any(not isinstance(row, dict) for row in supplied_metadata.values()):
@@ -234,7 +246,7 @@ def collect(base, task, checkpoint, snapshot, proposals=None):
         owner = {"role": rule["decision_owner"], "assignee": (fields.get("assignee") or {}).get("accountId")}
         semantic = {"field": key, "value": value, "schema": schema, "options": options, "dependencies": dependencies,
                     "owner": owner, "confirm_when": rule["confirm_when"]}
-        if due_field := (set(rule["logical_keys"]) & {"issue_analysis", "fix_details"}):
+        if has_run and (due_field := set(rule["logical_keys"]) & {"issue_analysis", "fix_details"}):
             semantic["material"] = {name: field_material(base, task, name) for name in sorted(due_field)}
         digest = quality.digest(semantic)
         needed = required(rule["required_when"], dict(fields, **proposals), metadata) or meta.get("required") is True
@@ -247,7 +259,7 @@ def collect(base, task, checkpoint, snapshot, proposals=None):
                    auto_extract=rule["auto_extract"], current_jira_value=current,
                    current_jira_observed=observed, metadata_verified=bool(meta), valid_value=valid_value(value, schema, options),
                    logical_keys=rule["logical_keys"], metadata={"schema": schema, "allowedValues": options} if meta else {})
-        if due and set(rule["logical_keys"]) & {"issue_analysis", "fix_details"}:
+        if has_run and due and set(rule["logical_keys"]) & {"issue_analysis", "fix_details"}:
             from workflow.quality_write import jira_field_body
             for logical in rule["logical_keys"]:
                 if logical in ("issue_analysis", "fix_details"):
@@ -275,18 +287,24 @@ def collect(base, task, checkpoint, snapshot, proposals=None):
         if present(current):
             result["existing"].append(key)
     result["unknown"].append({"kind": "future_forms", "reason": "未来转换表单及服务端 Validator 在实际到达时重新核对；本清单不宣称完整管理员工作流导出。"})
+    if trigger is not None:
+        scoped = jira_status.scoped_decision_fields(result, transition, rule, rules)
+        if set(proposals) - scoped:
+            raise ValueError("提议值包含当前转换无关字段")
+        result["pending"] = [key for key in result["pending"] if key in scoped]
+        result["unknown"] = [row for row in result["unknown"] if not row.get("due") or not row.get("field") or row["field"] in scoped]
     require_safe(admission, result, "采集结果")
     result["digest"] = quality.digest(result)
     return result
 
 
-def confirm(base, issue, run_id, checkpoint, snapshot, proposals, field_digests, proof):
+def confirm(base, issue, run_id, checkpoint, snapshot, proposals, field_digests, proof, *, trigger=None):
     from workflow import jira_status
     quality.check_proof(proof)
     with task_store.task_run_lock(base, issue):
         task = task_store.check_expected_run(base, issue, run_id)
         task_store.require_development(base, task)
-        packet = collect(base, task, checkpoint, snapshot, proposals)
+        packet = collect(base, task, checkpoint, snapshot, proposals, trigger=trigger)
         if not isinstance(field_digests, dict) or set(proposals) != set(field_digests):
             raise ValueError("每个确认值必须携带原字段摘要")
         if any(row.get("due") for row in packet["unknown"]):
@@ -307,13 +325,14 @@ def confirm(base, issue, run_id, checkpoint, snapshot, proposals, field_digests,
         if project_rules.scan_sensitive(project_rules.load_admission(station=base), json.dumps(records, ensure_ascii=False)):
             raise ValueError("字段确认含敏感信息")
         jira_status.save_state(base, task, state)
-        return collect(base, task, checkpoint, snapshot, proposals)
+        return collect(base, task, checkpoint, snapshot, proposals, trigger=trigger)
 
 
 def prepare_fields(base, task, checkpoint, document):
     """固定已确认的完整字段值与写前值；原生写入仍由 Agent 执行。"""
-    from workflow import jira_status
-    packet = collect(base, task, checkpoint, document["snapshot"], document.get("proposals", {}))
+    from workflow import jira_backfill, jira_status
+    jira_backfill.require_no_pending(base)
+    packet = collect(base, task, checkpoint, document["snapshot"], document.get("proposals", {}), trigger=document.get("trigger"))
     proposals = document.get("proposals", {})
     if not proposals or any(key not in packet["confirmed"] for key in proposals):
         raise ValueError("先复用有效决定确认完整字段值，再准备写入")

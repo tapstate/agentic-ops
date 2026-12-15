@@ -451,11 +451,12 @@ def readiness_snapshot(station, task):
             raise ValueError("目标分支与冻结基线分叉或回退：" + name)
         remote_head = remote_heads.get(work_branch)
         continuation = value.get("resolution_input", {}).get("continuations", {}).get(name)
-        expected_remote = continuation.get("expected_head") if continuation else None
+        adopted_head = (binding.get("observation") or {}).get("adopted_head")
+        expected_remote = continuation.get("expected_head") if continuation else adopted_head
         if task.get("replan") and task.get("stage") == "design_review":
             expected_remote = task["replan"].get("remote_work", {}).get(name)
         replan = task.get("replan") and task.get("stage") == "design_review"
-        if (replan or remote_head is not None) and remote_head != expected_remote:
+        if (replan or adopted_head is not None or remote_head is not None) and remote_head != expected_remote:
             raise ValueError("远端工作分支与接管合同不一致：" + name)
         result[name] = dict(state, target_branch=binding["target_branch"], target_sha=target,
                             remote_work_sha=remote_head, baseline_sha=base, relation="equal" if target == base else "advanced")

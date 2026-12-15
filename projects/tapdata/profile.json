@@ -59,7 +59,22 @@
           "local_stages": ["ci_validation"],
           "from": ["In Progress", "正在进行"],
           "to": "Tests Passed",
+          "transition_id": "111",
           "transition_name": "Tests Pass",
+          "test_link_requirement": {
+            "source_ref": "https://tapdata.atlassian.net/rest/api/3/workflowscheme/10252",
+            "issue_types": ["Test"],
+            "label": "T3",
+            "missing_reason": "TAP 缺陷的 T3 标签要求关联 Jira Test，或满足已批准的低风险例外",
+            "exception": {
+              "excluded_priorities": ["Highest", "High"],
+              "options": {
+                "customfield_10097": "No",
+                "customfield_10416": "Exception Approved - Low Risk"
+              },
+              "details_field": "customfield_10417"
+            }
+          },
           "field_requirements": [
             "issue_classification",
             "root_cause_category",
@@ -90,6 +105,7 @@
           ]
         },
         "merged": {
+          "external_settlement": true,
           "local_stages": [
             "ci_validation"
           ],
@@ -236,6 +252,12 @@
               "to": "Tests Passed",
               "transition_id": "71",
               "transition_name": "Tests Pass",
+              "native_required_fields": {"fixVersions": "Fix Version"},
+              "test_link_requirement": {
+                "source_ref": "https://tapdata.atlassian.net/rest/api/3/workflowscheme/10252",
+                "issue_types": ["Test"],
+                "missing_reason": "TAP Story 的 Tests Pass 要求至少关联一个 Jira Test"
+              },
               "field_requirements": [
                 "story_test_review",
                 "fix_versions"
@@ -255,6 +277,7 @@
               "field_requirements": []
             },
             "merged": {
+              "external_settlement": true,
               "local_stages": [
                 "ci_validation"
               ],

@@ -31,6 +31,8 @@ def plan(base, scope='task', source_backup=None):
     if scope not in ('task', 'station'):
         raise ValueError('清理范围必须为 task 或 station')
     base = Path(base).resolve()
+    from workflow import jira_backfill
+    jira_backfill.require_no_pending(base)
     config = rules.load(base)
     current = task_store.read_current(base)
     task = current['current']
@@ -103,7 +105,8 @@ def validate(plan):
 
 
 def clear_state(base, operation):
-    from workflow import station_clean, station_directories
+    from workflow import jira_backfill, station_clean, station_directories
+    jira_backfill.clear(base)
     station_clean._clear_active(base, operation)
     task_store.clear_data_backups(base)
     root = task_store.state_path(base)

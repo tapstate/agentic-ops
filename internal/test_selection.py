@@ -8,7 +8,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 RULES = (
+    ("workflow/acceptance_checklist.py", ("external_acceptance", "quality")),
+    ("workflow/jira_backfill.py", ("external_acceptance", "jira_status", "station_clean")),
+    ("workflow/jira_merged.py", ("external_acceptance", "jira_status", "station_clean")),
     ("workflow/station_cleanup_tree.py", ("cleanup_tree", "station_clean")),
     ("workflow/station_source_preservation.py", ("source_preservation",)),
     ("workflow/git_environment.py", ("git_refs", "quality", "station_source", "engineering_baseline", "station_resources")),
@@ -42,6 +47,7 @@ RULES = (
 )
 
 TEST_SUITES = {
+    "external_acceptance": ("python3", "tests/test_external_acceptance.py"),
     "source_preservation": ("python3", "tests/test_source_preservation.py"),
     "station_clean": ("python3", "tests/test_station_clean.py"),
     "cleanup_tree": ("python3", "tests/test_cleanup_tree.py"),

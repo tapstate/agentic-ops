@@ -101,7 +101,7 @@ def existing_warnings(base, task):
     for record in jira_status.pending_field_writes(base, task):
         add("jira_fields:" + record["operation_id"], "unknown", "字段写入尚未回读；保留原操作",
             record["source_ref"], record["run_id"])
-    attempts = jira_status.load_state(base, task)["attempts"]
+    attempts = jira_status.observed_attempts(base, task)
     for node, record in attempts.items():
         if (not isinstance(record, dict) or record.get("outcome") not in
                 ("ready", "unknown", "failed", "not_written", "skipped", "satisfied", "succeeded") or
@@ -149,7 +149,7 @@ def warnings(base, task, report=None):
     watermark = jira_watermark.status(base, task)
     if watermark.get("outcome") == "verified" and watermark.get("marker_version") != 2 and jira_watermark.config(base).get("schema_version") == 2:
         add("agenticops_version", "deferred", "旧版水印已回读；prepare 补齐四项标记，不覆盖原在途意图")
-    attempts = jira_status.load_state(base, task)["attempts"]
+    attempts = jira_status.observed_attempts(base, task)
     status_rules = jira_status.config(base, task)
     if status_rules.get("attempts"):
         due = ["takeover"]

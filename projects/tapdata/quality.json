@@ -1,4 +1,20 @@
 {
+  "external_acceptance": {
+    "schema_version": 1,
+    "required_criteria": {
+      "code": [
+        "reproduction",
+        "fix",
+        "regression"
+      ],
+      "artifact": [
+        "reproduction",
+        "fix",
+        "regression",
+        "artifact"
+      ]
+    }
+  },
   "schema_version": 1,
   "contract_revision": 4,
   "commit_evidence_checkpoint": "q4-acceptance",
