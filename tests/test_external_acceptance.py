@@ -343,9 +343,20 @@ class ExternalAcceptanceTests(unittest.TestCase):
                 'type': 'string', 'custom': 'com.atlassian.jira.plugin.system.customfieldtypes:textarea'}},
             'customfield_10372': {'name': 'Original PR URL', 'operations': ['set'], 'schema': {'type': 'string'}},
         }
-        return {'snapshot': snapshot, 'acceptance': packet}
+        document = {'snapshot': snapshot, 'acceptance': packet, 'release_impact': {
+            'coverage': '已逐项核对使用中的发行版本和 develop 的触发路径',
+            'source_ref': 'fixture:release-impact', 'decision': 'no_backport', 'disposition': '没有需要回补的发布线',
+            'basis': [{'kind': 'release_ref', 'ref': 'v4.25.0', 'revision': BASE, 'source_ref': 'fixture:git/release'}],
+            'affected_version_ids': ['10932'], 'unresolved': [], 'required_targets': []}}
+        self.confirm_release_impact(document)
+        return document
+
+    def confirm_release_impact(self, packet):
+        impact = jira_merged.plan(self.base, ISSUE, packet)['release_impact']
+        packet['release_impact']['confirmation'] = confirmation(impact['digest'])
 
     def approve_merge_plan(self, packet):
+        self.confirm_release_impact(packet)
         plan = jira_merged.plan(self.base, ISSUE, packet)
         self.assertEqual(plan['blockers'], [], plan)
         self.assertEqual(plan['missing_fields'], [], plan)
@@ -381,6 +392,7 @@ class ExternalAcceptanceTests(unittest.TestCase):
 
     def test_cold_merge_uses_live_upstream_form_and_never_guesses_direct_transition(self):
         packet = self.merged_packet()
+        del packet['release_impact']
         snapshot = packet['snapshot']
         snapshot['issue']['fields']['status'] = {'id': '3', 'name': '正在进行'}
         snapshot['transitions'] = [
@@ -394,7 +406,8 @@ class ExternalAcceptanceTests(unittest.TestCase):
         self.assertEqual(plan['field_guidance'][0]['state'], 'unread')
         self.assertIsNone(plan['request'])
         snapshot['issue']['fields']['customfield_13000'] = 'has native value'
-        plan = self.approve_merge_plan(packet)
+        plan = jira_merged.plan(self.base, ISSUE, packet)
+        self.assertEqual(plan['release_impact']['status'], 'missing')
         self.assertEqual(plan['request']['transition'], {'id': '111'})
         snapshot['transitions'][0]['fields'] = ['unread form']
         plan = jira_merged.plan(self.base, ISSUE, packet)
@@ -402,7 +415,7 @@ class ExternalAcceptanceTests(unittest.TestCase):
         self.assertIsNone(plan['request'])
         snapshot['issue']['fields']['status'] = {'id': '40', 'name': 'Analyzed'}
         snapshot['transitions'] = [{'id': '421', 'to': {'id': '3', 'name': '正在进行'}, 'fields': {}}]
-        plan = self.approve_merge_plan(packet)
+        plan = jira_merged.plan(self.base, ISSUE, packet)
         self.assertEqual(plan['request']['transition'], {'id': '421'})
         self.assertIsNone(task_store.read_task(self.base))
 
@@ -464,6 +477,7 @@ class ExternalAcceptanceTests(unittest.TestCase):
         read_only = jira_merged.plan(self.base, ISSUE, {'snapshot': packet['snapshot']}, current)
         self.assertEqual(read_only['status'], 'already_merged')
         self.assertEqual(read_only['blockers'], [])
+        self.assertEqual(read_only['release_impact']['status'], 'missing')
         self.assertEqual(read_only['local_completion']['status'], 'completed')
         self.assertIsNone(read_only['request'])
         self.assertEqual(path.read_bytes(), before)
@@ -471,6 +485,49 @@ class ExternalAcceptanceTests(unittest.TestCase):
         self.assertNotIn('merged', jira_status.observed_attempts(self.base, dict(current, run_id=ISSUE + '-87654321')))
         current['task_repositories'][REPO]['deliveries'][0]['merge_commit'] = 'e' * 40
         self.assertNotIn('merged', jira_status.observed_attempts(self.base, current))
+
+    def test_develop_merge_cannot_settle_unassessed_release_impact(self):
+        packet = self.merged_packet()
+        assessment = packet.pop('release_impact')
+        plan = jira_merged.plan(self.base, ISSUE, packet)
+        self.assertEqual(plan['release_impact']['status'], 'missing')
+        self.assertEqual(plan['blockers'], plan['release_impact']['blockers'])
+        self.assertIsNone(plan['request'])
+        self.assertEqual(plan['acceptance']['actions']['delivery']['blocking'], [])
+        self.assertIn(FIELD, jira_backfill.plan(self.base, ISSUE, self.backfill_packet())['request']['fields'])
+
+        packet['release_impact'] = dict(assessment, basis=[{'kind': 'release_ref', 'ref': 'refs/heads/develop',
+            'revision': BASE, 'source_ref': 'fixture:git/develop'}])
+        invalid = jira_merged.plan(self.base, ISSUE, packet)
+        self.assertIn('缺少可核验的发布范围依据', invalid['blockers'][0])
+        self.assertIsNone(invalid['request'])
+        packet['release_impact'] = assessment
+        self.assertEqual(jira_merged.plan(self.base, ISSUE, packet)['status'], 'ready')
+        assessment['decision'] = 'pending'
+        self.confirm_release_impact(packet)
+        self.assertIsNone(jira_merged.plan(self.base, ISSUE, packet)['request'])
+        assessment.update(unresolved=['当前维护线仍待核对'], required_targets=[REPO + '@release-v4.25.0'],
+                          affected_version_ids=['10932', '11003'], decision='backport')
+        self.confirm_release_impact(packet)
+        blocked = jira_merged.plan(self.base, ISSUE, packet)
+        self.assertIn('versions', blocked['missing_fields'])
+        self.assertIn('发布线影响尚待确认：当前维护线仍待核对', blocked['blockers'])
+        self.assertIn('必修发布交付尚未核实合并：' + REPO + '@release-v4.25.0', blocked['blockers'])
+        self.assertEqual(plan['acceptance_digest'], blocked['acceptance_digest'])
+        self.assertIsNone(blocked['request'])
+
+    def test_active_run_already_merged_still_surfaces_release_gap_in_completion(self):
+        packet = self.merged_packet()
+        del packet['release_impact']
+        packet['snapshot']['issue']['fields']['status'] = {'id': '10055', 'name': 'Merged'}
+        current = {'issue_key': ISSUE, 'run_id': ISSUE + '-12345678', 'stage': 'ci_validation',
+                   'facts': {}, 'outcome': 'in_progress'}
+        with mock.patch.object(jira_status, 'delivery_ready', return_value=(True, [])):
+            plan = jira_merged.plan(self.base, ISSUE, packet, current)
+        self.assertEqual(plan['status'], 'already_merged')
+        self.assertEqual(plan['local_completion']['status'], 'blocked')
+        self.assertEqual(plan['local_completion']['blocking'], plan['release_impact']['blockers'])
+        self.assertIsNone(plan['request'])
 
     def test_merge_checks_all_required_prs_even_in_same_repo_and_allows_backfill(self):
         packet = self.merged_packet()
@@ -522,22 +579,28 @@ class ExternalAcceptanceTests(unittest.TestCase):
         other['pr']['merged_at'] = None
         self.assertIn(target + ':merged_readback', jira_merged.plan(self.base, ISSUE, packet)['blockers'])
 
-    def test_merged_release_requires_the_confirmed_versions_in_jira(self):
-        repository = 'tapdata/tapdata'
-        packet = json.loads(json.dumps(self.merged_packet()).replace(REPO, repository))
+    def merged_release_packet(self):
+        packet = self.merged_packet()
         acceptance, snapshot = packet['acceptance'], packet['snapshot']
         branch = 'release/4.0'
-        develop = repository + '@develop'
-        target = repository + '@' + branch
+        target = REPO + '@' + branch
         acceptance['repositories'][0]['base_branch'] = branch
         acceptance['repositories'][0]['pr']['base_ref'] = branch
         acceptance['scope']['delivery_targets'] = [target]
-        acceptance['scope']['verification_facts'][target] = acceptance['scope']['verification_facts'].pop(develop)
-        acceptance['verification'][target] = acceptance['verification'].pop(develop)
+        acceptance['scope']['verification_facts'][target] = acceptance['scope']['verification_facts'].pop(TARGET)
+        acceptance['verification'][target] = acceptance['verification'].pop(TARGET)
         for case in acceptance['scope']['criteria']:
             case['target'] = target
         fields = snapshot['issue']['fields']
         fields['fixVersions'] = [{'id': '201', 'name': '先前版本'}]
+        packet['release_impact'].update(required_targets=[target], decision='backport', disposition='回补 release/4.0')
+        self.confirm_release_impact(packet)
+        return packet, branch, target
+
+    def test_merged_release_requires_the_confirmed_versions_in_jira(self):
+        packet, branch, _ = self.merged_release_packet()
+        acceptance = packet['acceptance']
+        fields = packet['snapshot']['issue']['fields']
         plan = jira_merged.plan(self.base, ISSUE, packet)
         self.assertIn('待确认已合并修复线对应的 Jira Fix Version：' + branch, plan['blockers'])
         acceptance['scope']['delivery_versions'] = {
@@ -549,6 +612,39 @@ class ExternalAcceptanceTests(unittest.TestCase):
         self.assertEqual(plan['missing_fields'], ['fixVersions'])
         fields['fixVersions'].append({'id': '202', 'name': '实际修复版本'})
         self.approve_merge_plan(packet)
+
+    def test_already_merged_does_not_offer_completion_while_release_ci_failed(self):
+        packet, branch, target = self.merged_release_packet()
+        acceptance = packet['acceptance']
+        acceptance['scope']['delivery_versions'] = {
+            branch: {'fix_version_ids': ['202'], 'source_ref': 'fixture:release-plan'}}
+        packet['snapshot']['issue']['fields'].update(
+            status={'id': '10055', 'name': 'Merged'}, fixVersions=[{'id': '202', 'name': '实际修复版本'}])
+        acceptance['repositories'][0]['pr']['checks']['state'] = 'FAILURE'
+        report = self.check(acceptance)
+        acceptance['scope_confirmation'] = confirmation(report['scope_digest'])
+        acceptance['acceptance_confirmation'] = confirmation(report['acceptance_digest'])
+        current = {'issue_key': ISSUE, 'run_id': ISSUE + '-12345678', 'stage': 'ci_validation',
+                   'facts': {}, 'outcome': 'in_progress'}
+        with mock.patch.object(jira_status, 'delivery_ready', return_value=(True, [])):
+            plan = jira_merged.plan(self.base, ISSUE, packet, current)
+        self.assertEqual(plan['status'], 'already_merged')
+        self.assertEqual(plan['release_impact']['status'], 'confirmed')
+        self.assertEqual(plan['local_completion']['status'], 'blocked')
+        self.assertIn(target + ':ci', plan['local_completion']['blocking'])
+
+    def test_release_target_fix_version_is_only_due_at_settlement(self):
+        packet, _, _ = self.merged_release_packet()
+        acceptance, snapshot = packet['acceptance'], packet['snapshot']
+        fields = snapshot['issue']['fields']
+        fields['status'] = {'id': '3', 'name': '正在进行'}
+        snapshot['transitions'] = [{'id': '111', 'to': {'id': '10082', 'name': 'Tests Passed'}, 'fields': {}}]
+        report = self.check(acceptance)
+        acceptance['scope_confirmation'] = confirmation(report['scope_digest'])
+        acceptance['acceptance_confirmation'] = confirmation(report['acceptance_digest'])
+        plan = jira_merged.plan(self.base, ISSUE, packet)
+        self.assertEqual(plan['request']['transition'], {'id': '111'})
+        self.assertNotIn('fixVersions', plan['missing_fields'])
 
     def test_merge_preserves_check_failure_and_requires_bound_skip_decision(self):
         packet = self.merged_packet()

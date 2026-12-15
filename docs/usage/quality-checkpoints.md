@@ -31,6 +31,16 @@ quality.py 的 status/apply 默认省略完整 context、方法定义和历史�
 
 同一任务已有工位 run 时，最终转换沿用受管任务的完成判定。`local_completion` 一次列出待核实的质量处置、评审、CI 或修复线回执。Jira 字段仍可独立补录。Jira 已达 `Merged` 时，`local_completion.next_action` 指明继续补齐，或使用 `task.py advance` 完成本地结算。原 run 已完成且工位有对应的已验证转换回执时，提供最新 Jira 快照即可复查状态和字段。
 
+#### 已合并 TapData 缺陷的发布线影响
+
+从外部成果接手时，develop 已合并和 Jira 已有影响版本仍须核对发布线覆盖。按[开 PR 前的版本影响分析](../../projects/tapdata/runbooks/build-test-and-local-run.md#开-pr-前的版本影响分析)查明范围，优先复用 Jira 中已有的分析、实际发行版本来源以及经研发确认的回补决定。把证据和处置留在现有 Jira 交接材料，并在 `merged-plan` 的顶层输入提供 `release_impact`。
+
+- `coverage` 说明查了哪些发行线和适用版本，`source_ref` 指向可回查的分析。`basis` 至少包含一条 `{kind: "release_ref", ref, revision, source_ref}` 固定发行线的完整 SHA，或 `{kind: "release_inventory", source_ref}` 的直接发行清单依据。
+- `affected_version_ids` 列出本单已确认且应在 Jira `versions` 回读的版本 ID，`unresolved` 列出尚待核实的范围。`decision` 填 `backport`、`no_backport` 或 `pending`，分别表示需回补、经确认无需或无需继续回补、待决定。`required_targets` 沿用外部验收交付项标识列出必须回补的目标，`disposition` 说明回补处置及理由。仅核对 develop、尚未排期或不知道客户使用情况时，如有未核实的影响范围要明确列出。
+- `confirmation` 使用 `release_impact.digest` 和实际研发决定的来源，沿用上文的确认格式。影响分析的补录和确认独立于已有质量报告与验收。需回补的目标仍须核验实际合并及修复版本回读。
+
+计划始终展示适用的 `release_impact`。缺项只暂停整单 `Merged` 转换和该接续计划中的待完成动作，既有上游转换和独立补录可继续。已回读为 `Merged` 或已完成的历史事实照常保留，剩余影响分析在当前交接中披露。
+
 在当前会话交接剩余事项时，沿用[工位收尾提示](task-authorization.md#工位收尾提示)及用户本次选择。
 
 计划为 `ready` 时加入稳定 `operation_id`、`plan_digest` 和绑定该摘要的实际写入授权 `authorization`，调用 `merged-prepare`。这一步以同一批原生事实重新核验交付范围、证据、Jira 当前值和归属，并保存本次转换意图。Agent 发送前核对返回的 `conditions`，仅调用返回的 `transition`，再通过 `merged-readback` 输入原操作 ID 和新快照。若结果未知，先回读原操作；只有明确未执行且原状态仍在时才能结清为 `not_written`。Jira 已达终点时返回 `already_merged`。`task.py next` 和任务进度沿用同一 run、工位和交付的已验证回执；Jira 当前状态仍以实时回读为准。

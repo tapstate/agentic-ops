@@ -65,7 +65,7 @@ Agent 按以下顺序主动处理，不等待研发提醒状态流转：
 
 ### 合并后的连续收尾
 
-外部会话已完成合并时，可沿[已合并成果收尾](../../../../../docs/usage/quality-checkpoints.md#接手已合并的-jira-交付)核对同一 Jira 的全部必需 PR、到期字段和实际验收。已有活动 run 时，同时处理合并计划返回的 `local_completion` 缺项。按 Jira 实时表单推进 `Merged` 并回读后，沿原 run 完成本地推进和保全。
+外部会话已完成合并时，可沿[已合并成果收尾](../../../../../docs/usage/quality-checkpoints.md#接手已合并的-jira-交付)核对同一 Jira 的全部必需 PR、到期字段和实际验收。缺陷同时查看合并计划中的[发布线影响](../../../../../docs/usage/quality-checkpoints.md#已合并-tapdata-缺陷的发布线影响)。Agent 先用 Jira、发行版本和 Git 证据补齐分析，剩余回补处置交研发核实。已有活动 run 时，同时处理 `local_completion` 缺项。按 Jira 实时表单推进 `Merged` 并回读后，沿原 run 完成本地推进和保全。
 
 主动跟进或恢复时发现合并，先回读全部目标 PR 的仓库、Head、目标分支、merged_at 和 merge_commit，按现有 repository delivery 入口记录并核对当前最终候选；多仓缺少任一交付时只暂停依赖该仓的完成动作，继续核实其余成果。用户告知合并时同样直接回读。
 

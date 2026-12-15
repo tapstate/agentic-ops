@@ -73,13 +73,14 @@ def needed_fields(base, task, snapshot, transition, rule, deliveries):
     return needed
 
 
-def delivery_version_problems(base, task, snapshot, acceptance, deliveries):
+def delivery_version_problems(base, task, snapshot, acceptance, deliveries, required_targets):
     spec = issue_versions.rules(base, task)
     if not spec:
         return [], []
     # Reuse the same release-line rule as managed delivery. The confirmed scope
     # ties native Jira version IDs to actual target branches.
-    branches = {row['base_branch'] for row in deliveries if row['repository'] == spec['product_repository']}
+    branches = {row['base_branch'] for row in deliveries
+                if row['repository'] == spec['product_repository'] or row['target'] in required_targets}
     branches.discard(spec['preferred_branch'])
     if not branches:
         return [], []
@@ -99,6 +100,82 @@ def delivery_version_problems(base, task, snapshot, acceptance, deliveries):
     except ValueError:
         actual = set()
     return problems, ['fixVersions'] if expected - actual else []
+
+
+def valid_release_basis(rows, preferred_branch):
+    if not isinstance(rows, list) or not rows:
+        return False
+    for row in rows:
+        if not isinstance(row, dict) or not acceptance_checklist.text(row.get('source_ref')):
+            return False
+        if row.get('kind') == 'release_inventory':
+            continue
+        ref = row.get('ref')
+        if (row.get('kind') != 'release_ref' or not acceptance_checklist.text(ref)
+                or ref == preferred_branch or ref.endswith('/' + preferred_branch)
+                or not acceptance_checklist.commit(row.get('revision'))):
+            return False
+    return True
+
+
+def release_impact(base, task, identity, snapshot, deliveries, assessment):
+    spec = issue_versions.rules(base, task)
+    if not spec:
+        return None
+    if not isinstance(assessment, dict):
+        return {'status': 'missing', 'digest': None, 'missing_fields': [],
+                'blockers': ['缺少发布线影响分析：核对在用发行版本、源码和既有回补决定']}
+
+    fields = snapshot['issue']['fields']
+    actor = (fields.get('assignee') or {}).get('accountId')
+    blockers, missing_fields = [], []
+    coverage, source_ref = assessment.get('coverage'), assessment.get('source_ref')
+    disposition = assessment.get('disposition')
+    unresolved, targets = assessment.get('unresolved'), assessment.get('required_targets')
+    if (not all(acceptance_checklist.text(value) for value in (coverage, source_ref, disposition))
+            or any(not isinstance(rows, list) or not all(acceptance_checklist.text(row) for row in rows)
+                   or len(rows) != len(set(rows)) for rows in (unresolved, targets))):
+        return {'status': 'pending', 'digest': None, 'missing_fields': [],
+                'blockers': ['发布线影响分析需说明已核对范围、依据、回补处置、待确认事项和必修交付项']}
+    basis = assessment.get('basis')
+    if not valid_release_basis(basis, spec['preferred_branch']):
+        return {'status': 'pending', 'digest': None, 'missing_fields': [],
+                'blockers': ['缺少可核验的发布范围依据：提供发行线 Git ref 和完整 SHA，或直接的发行清单依据']}
+    try:
+        affected = repair_delivery.ids(assessment.get('affected_version_ids'))
+    except ValueError as error:
+        return {'status': 'pending', 'digest': None, 'missing_fields': [], 'blockers': [str(error)]}
+
+    try:
+        observed = repair_delivery.field_ids(snapshot['issue'], task, spec['field'])
+    except ValueError as error:
+        observed = set()
+        blockers.append(str(error))
+        missing_fields.append(spec['field'])
+    if affected - observed:
+        missing_fields = [spec['field']]
+    if observed - affected:
+        blockers.append('Jira 仍有影响版本未纳入本次分析：' + '、'.join(sorted(observed - affected)))
+    if unresolved:
+        blockers.append('发布线影响尚待确认：' + '；'.join(unresolved))
+    decision = assessment.get('decision')
+    if decision != ('backport' if targets else 'no_backport'):
+        blockers.append('待明确是否回补，并核对决定与必修交付项一致')
+    covered = {row['target'] for row in deliveries if row['base_branch'] != spec['preferred_branch']}
+    for target in sorted(set(targets) - covered):
+        blockers.append('必修发布交付尚未核实合并：' + target)
+
+    details = {'coverage': coverage, 'source_ref': source_ref, 'decision': decision, 'disposition': disposition,
+               'basis': sorted(basis, key=quality.digest), 'affected_version_ids': sorted(affected),
+               'required_targets': sorted(targets), 'unresolved': sorted(unresolved)}
+    delivered = [{field: row[field] for field in ('target', 'repository', 'base_branch', 'number', 'head_sha', 'merge_sha')}
+                 for row in deliveries]
+    digest = quality.digest([identity, spec, delivered, details])
+    confirmation = assessment.get('confirmation')
+    if not actor or not acceptance_checklist.proof(confirmation, digest, actor=actor):
+        blockers.append('待研发核实发布线影响范围及回补处置')
+    return {'status': 'pending' if blockers or missing_fields else 'confirmed', 'digest': digest,
+            'blockers': blockers, 'missing_fields': missing_fields, **details}
 
 
 def active_scope_problems(base, current, deliveries):
@@ -211,10 +288,17 @@ def plan(base, issue, document, current=None):
         report['handoff']['local_run'] = {'run_id': current['run_id'], 'stage': current['stage'],
                                           'takeover_version': current.get('facts', {}).get('agenticops_version')}
     missing = needed_fields(base, task, snapshot, transition, rule, deliveries)
+    release = release_impact(base, task, identity, snapshot, deliveries, document.get('release_impact'))
+    settling = trigger == 'merged' or (already_merged and active is not None)
     if not settled:
-        version_blockers, version_missing = delivery_version_problems(base, task, snapshot, acceptance, deliveries)
+        required_targets = (release or {}).get('required_targets', []) if settling else []
+        version_blockers, version_missing = delivery_version_problems(
+            base, task, snapshot, acceptance, deliveries, required_targets)
         problems.extend(version_blockers)
         missing.update(version_missing)
+    if release and settling:
+        problems.extend(release['blockers'])
+        missing.update(release['missing_fields'])
     missing = sorted(missing)
     field_guidance = jira_status.guidance_for(missing, rules, task)
     for entry in field_guidance:
@@ -223,6 +307,9 @@ def plan(base, issue, document, current=None):
     actor = snapshot.get('current_user', {}).get('accountId')
     if not acceptance_checklist.text(actor) or actor != (fields.get('assignee') or {}).get('accountId'):
         problems.append('需要同一 Jira 连接的当前经办人')
+    if local_completion is not None and not complete and (problems or missing):
+        local_completion.update(status='blocked', next_action='resolve_delivery_blockers',
+                                blocking=list(dict.fromkeys([*problems, *('待补齐 Jira 字段：' + field for field in missing)])))
     updated = fields.get('updated')
     acceptance_checklist.instant(updated)
     markers = {key: {k: v for k, v in row.items() if k != 'source_ref'} for key, row in
@@ -236,6 +323,8 @@ def plan(base, issue, document, current=None):
     context = {'request': request, 'conditions': conditions, 'actor': actor, 'transition_trigger': trigger,
                'deliveries': deliveries, 'acceptance_digest': report['acceptance_digest'],
                'scope_digest': report['scope_digest']}
+    if release is not None:
+        context['release_impact'] = release
     if local_completion is not None:
         context['local_completion'] = local_completion
     jira_collect.require_safe(project_rules.load_admission(station=base), context, 'Jira 已合并成果收尾')
