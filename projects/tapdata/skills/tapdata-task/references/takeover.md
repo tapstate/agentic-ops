@@ -6,7 +6,7 @@
 
 新接管预检通过后，TapData 项目入口会尝试更新已安装的 DBForge CLI；首次实际使用由共享 [ao-dbforge](../../../../../skills/shared/ao-dbforge/SKILL.md) 安装和配置。未安装、更新失败或 token 尚未填写不阻塞无依赖的接管工作；读取本次返回结果，不重复更新。原 run、同一在途操作恢复和分支更正不触发这项工具更新。
 
-接管前、恢复及每个新工作段先按[归属合同](../../../../../docs/architecture/single-task-station.md#jira-任务级接管协调与授权)原生读取 Jira 站点、任务 ID、当前用户与四项标记。完整分支预检和 run/op 持久化后，重新读取归属并写四项标记、回读接管评论，紧接着处理项目状态同步，再恢复源码准备；不再发协调评论或报活。异主先核实人工交接、旧执行者停写和在途操作。旧协调记录用 coordination status/retire 核验退出；清理不清空远端标记。旧安装按实际合同，不手改状态迁移。
+接管前和恢复时先按[接管完整工程](../../../../../docs/usage/task-authorization.md#接管完整工程)核对 Jira 当前状态、该回填的字段及 Test 要求。每个新工作段按[归属合同](../../../../../docs/architecture/single-task-station.md#jira-任务级接管协调与授权)原生读取 Jira 站点、任务 ID、当前用户与四项标记。完整分支预检和 run/op 持久化后，重新读取归属并写四项标记、回读接管评论，随后处理项目状态同步并恢复源码准备。异主先核实人工交接、旧执行者停写和在途操作。旧协调记录用 coordination status/retire 核验退出；清理不清空远端标记。旧安装按实际合同接续。
 
 用户以 Jira key 要求继续已有任务、跨版本升级后接续，或升级前保全进展时，使用共享 [ao-task-resume](../../../../../skills/shared/ao-task-resume/SKILL.md)。Jira/GitHub 保存有效设计、决定、真实历史基线与完整 Head、验证和剩余事项；缺项由 AI 核实并协助用户补齐。该技能只整理可信输入，接管、授权、质量和状态写入仍使用本 Skill 的现役入口，不解析旧 epoch 或复制旧 PASS。
 
@@ -24,5 +24,7 @@
 4. 失败保留原 run/op/request 恢复；完成后 repository context 核验完整 source、ref/SHA 与基线摘要，不把远程页面或缓存当已确认基线。Git 操作只使用 context 的 source 路径，不启动嵌套 Agent。
 5. 修改仓通过 repository add --repo <repo> --work-branch <branch> --base-branch <PR目标> --scope <范围> --verification <方式> --operation-id <新op-id> --expected-revision <revision> --expected-run-id <run> --issue-key <issue> --dir <station> 登记并准备工作分支；只允许冻结基线内仓库。范围变化使旧授权失效。
 6. 续办原 run 不重写已有基线。新 run 续办旧分支时，用 takeover --continuation-input <json> 显式给出以仓库 ID 为键的 work_branch/baseline_sha/expected_head，均需真实 Git/PR 核验；旧报告不自动变成新验收。随后 repository add 使用 --expected-head 核对续办分支。追加当前 Profile 允许的可选仓库时，使用[同周期方案返工](../../../../../docs/usage/task-authorization.md#同周期方案返工)，保留成果并重新确认受影响方案和授权；更换工程版本或超出支持范围时须归档清理后重接，不能偷改冻结清单。
+
+若接管后才发现已有分支和 PR，在 task_intake 或 design_review 为尚未登记的仓库执行 repository add，传入原分支、完整 Head 与 `--existing-pr-input`。材料使用验收清单的 PR 行格式，记录待接手的真实 PR 回读。工具复核同仓、目标分支、当前远端 Head 和冻结基线，沿原 run 登记候选；验收及后续流转继续核对原报告与真实决定。
 7. 分支预检通过并持久化接管操作后、源码准备前，按返回的 `takeover.next_step` 和 `sync_actions` 接续，按[四项接管标记](../../../../../docs/usage/quality-checkpoints.md#四项接管标记)先读取 Jira 四项字段和当前连接登录用户，执行 jira_watermark prepare、原生整体写入、complete 回读；字段 ID 取 Profile，不按显示标题定位。既有标记先核实旧 run 处置，同一 run 保留原版本和时间；未知结果先核对原操作。
 8. 四项标记 verified 后，在本轮主动处理 `takeover_comment`，不等待 Q1 或研发提醒。按[摘要发送与防重](../../../../../docs/usage/quality-checkpoints.md#摘要发送与防重)取得稳定 id 和正文，prepare_write 携带写前新回读的 takeover_snapshot，沿[评论写入与回读合同](../../../../../docs/usage/quality-checkpoints.md#jira-回写内容与字面-html-展示)选择连接器支持的格式，发布后核验评论 ID、正文和作者。已有授权直接复用，已验证不重发，未知结果沿原操作回读。标记失败暂停摘要；同步异常保留待办，继续无依赖研发。评论回读或记录未知结果后紧接着按 Project status_sync 节点处理状态，再沿原 takeover 恢复源码准备；源码准备不是接管完成；本轮结束汇总 `takeover.remaining` 和原因，未完成显示“接管待收尾”。

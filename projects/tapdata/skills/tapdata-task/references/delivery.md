@@ -42,7 +42,8 @@ Agent 按以下顺序主动处理，不等待研发提醒状态流转：
 - TapData 缺陷开 Draft PR 前先按[开 PR 前的版本影响分析](../../../runbooks/build-test-and-local-run.md#开-pr-前的版本影响分析)分析范围，并按[Jira 回写与换线](../../../runbooks/build-test-and-local-run.md#jira-回写与换线)完成 `impact-readback`。有意义变更且完成第一轮针对性验证后建议 Draft PR；如验证受阻，按项目标准披露现状。Q3 是自动首轮事实检查点，使用 `execute` 导入真实报告、`jira_status` 导入 TapTest 状态，在所有已选修复后项符合合同后执行 `auto_checkpoint`；Q4 才展示验收检查项（含实际关联 Test）、当前 SHA 的执行证据与风险，使用 `decide/checkpoint` 记录用户最终验收。用户可接受风险，不得把未执行、跳过、未知或失败改成通过。
 - 仅对启用 `status_sync` 的任务：Q4 完成并进入 `ci_validation` 后，立即读取 Jira issue、已链接 Test、每个 Test 的 Test Details 和可用 transitions，执行 `jira_status.py prepare --trigger tests_passed --operation-id <op-id>`。Manual/Unit 在 Q4 以同一 `case_ref`、当前用例版本和对应方式记录当前完整 SHA 的 PASS 证据及逐项 `accept`；TapTest 导入 `quality.py` 的 `jira_status` 动作，按[状态依据](../../../../../docs/usage/quality-checkpoints.md#taptest-的-jira-状态依据)接纳，不要求本地 PASS 或逐项确认；Q4 总体须满足对应合同。Jira 已是 `Tests Passed` 也先核对这些事实；当前为 `In Progress` 且返回 `ready` 时同步尝试一次并写后回读。缺少 Jira 事实、关联、类型、版本或确认时，工具提示用户补充/调整后可以重新做预检；已发起的 Jira 转换不在同一节点盲目重试。
 - 每个 PR 创建或更新时读取实际安装版本并显示 `AgenticOps 版本 XXX`，提审前按[PR 内容模板](../../../../../docs/usage/quality-checkpoints.md#pr-内容模板与兼容发布)纳入 `required_pr_summaries` 返回的当前覆盖区块和尾部元信息，普通关联与版本置尾一次，不重复正常 CI 流水，并回读 PR 正文及手动路径所需 Jira 关联。每个 PR 都要核对目标集成测试是否实际运行；其他 Checks 绿色、未触发、跳过、零用例或缺报告均主动展示具体缺口并请求研发明确处置，不能直接进入下一步或以建票代替确认。使用现有 verification 的原始结果和 decision 记录，确认不等于 PASS，也不解除用例验收、失败、PR Checks 和服务端条件。
-- PR Ready 前必须更新每个任务仓库当前 PR Head 的 `ci.py watch` 记录，再以同一 Jira 快照运行 `pr_ready.py` 复核。Test 工作项本身无需 Done。Checks 全部明确成功或具有绑定当前 Head 及具体缺口的有效提审例外，并满足 Q1-Q4 与检查项时，只表示预检通过。按有效授权使用原生 GitHub 工具推进剩余 PR，结果未知先回读；所有目标 PR 身份、当前 Head、OPEN 及 isDraft=false 回读确认后才可称为 PR Ready。证据与具体例外使用[PR Ready 核对](../../../../../docs/usage/quality-checkpoints.md#pr-ready-核对)，不重复索取已覆盖提审的决定。确认 Ready 后执行 `jira_status.py prepare --trigger pr_submitted --operation-id <op-id>`，只有 ready 才原生转换并回读。同步缺项先复用事实补齐，仅无法处理的决定交研发。随后按[Ready 后跟进](#ready-后跟进)继续。
+- 有 Draft 后，先用 `ci.py watch` 记录各仓当前 PR Head 的 Checks，再导入 CI 报告和确认 Q4。续接若先前已确认验收，补回读时核对原报告的 Head、运行、尝试编号和实际结果。只有证据、结果及确认范围均相同，才将原材料和真实决定绑定到可核对的当前事实。新失败、不同版本或未知结果走各自缺项处理。Checks 跳过仍按实际适用范围和项目提审要求核对。
+- PR Ready 前以当前 Checks 记录、同一 Jira 快照运行 `pr_ready.py` 复核。Test 工作项本身无需 Done。Checks 全部明确成功或具有绑定当前 Head 及具体缺口的有效提审例外，并满足 Q1-Q4 与检查项时，只表示预检通过。按有效授权使用原生 GitHub 工具推进剩余 PR，结果未知先回读；所有目标 PR 身份、当前 Head、OPEN 及 isDraft=false 回读确认后才可称为 PR Ready。证据与具体例外使用[PR Ready 核对](../../../../../docs/usage/quality-checkpoints.md#pr-ready-核对)，不重复索取已覆盖提审的决定。确认 Ready 后执行 `jira_status.py prepare --trigger pr_submitted --operation-id <op-id>`，只有 ready 才原生转换并回读。同步缺项先复用事实补齐，仅无法处理的决定交研发。随后按[Ready 后跟进](#ready-后跟进)继续。
 
 提审取证可先省略下述 --input 取得配置的目标转换 ID。保留该卡实时可用转换及 `transitions.fields`。有原生响应文件时，用 `jira_status.py pr-read-request --dir <工位> --issue-key <卡号> --expected-run-id <run> --input <转换响应文件>` 获取该卡 issue 请求的字段 ID，在原生工具请求上指定这些字段。保留原始表单、当前值、实际关联 Test/PR/CI 等既有材料；按缺项定向补查。连接器能直接传文件时沿用受管交互路径，使用文件组合为原有 `prepare --input` 快照，并使用 `--brief` 查看结果与缺项；只有聊天结果时也先限制请求字段，避免重新拼接全量响应到 shell 命令。字段未返回不能当成空值，表单未观察到不能当作可提审。
 
@@ -60,12 +61,22 @@ Agent 按以下顺序主动处理，不等待研发提醒状态流转：
 
 在现有交接材料中记录各仓 PR、已发布的完整 Head、该 Head 已纳入的目标分支基线，以及待审查、待合并或待处理事项和对应负责人。当前会话可继续跟进时，主动间隔回读同一批 PR 的 Head、CI、评审和合并状态，直至确认合并或需要暂停。在有变化或需要交接时更新进展。发现 Head 变化先核实来源并复核受影响证据。仅目标分支推进、显示 `BEHIND` 或本地合并预检失败时保留已发布基线。审查、合并以及授权范围内的处理仍由各自责任人按现有规则执行。
 
-会话暂停时保留接续点和责任人，恢复后直接回读 Jira 与原 PR。跨会话的共享提醒由 Jira Automation 提供，只有对应规则可用且已核验时才告知研发提醒已生效。回读确认合并后，按下节继续。
+会话暂停时保留接续点和责任人，恢复后直接回读 Jira 与原 PR。回读确认合并后，按下节继续。
 
 ### 合并后的连续收尾
 
+外部会话已完成合并时，可沿[已合并成果收尾](../../../../../docs/usage/quality-checkpoints.md#接手已合并的-jira-交付)核对同一 Jira 的全部必需 PR、到期字段和实际验收。缺陷同时查看合并计划中的[发布线影响](../../../../../docs/usage/quality-checkpoints.md#已合并-tapdata-缺陷的发布线影响)。Agent 先用 Jira、发行版本和 Git 证据补齐分析，剩余回补处置交研发核实。已有活动 run 时，同时处理 `local_completion` 缺项。按 Jira 实时表单推进 `Merged` 并回读后，沿原 run 完成本地推进和保全。
+
 主动跟进或恢复时发现合并，先回读全部目标 PR 的仓库、Head、目标分支、merged_at 和 merge_commit，按现有 repository delivery 入口记录并核对当前最终候选；多仓缺少任一交付时只暂停依赖该仓的完成动作，继续核实其余成果。用户告知合并时同样直接回读。
+
+确认全部必需 PR 已合并后，按[工位收尾提示](../../../../../docs/usage/task-authorization.md#工位收尾提示)核对待办。在当前会话集中提示实际剩余事项，按用户对本次跳过的明确决定继续收尾。
 
 TapData 缺陷先按[Jira 回写与换线](../../../runbooks/build-test-and-local-run.md#jira-回写与换线)完成本轮版本、评论和 `line-readback`。有下一条线时持久归档、清理并接管下一目标，整单保持开放。执行 task next，按当前 Jira 状态补齐 tests_passed、pr_submitted；整单具备结算条件时再处理 merged；每次转换前读取实时表单，prepare 返回 ready 才原生执行，写后 complete 回读。已达目标不重复转换；旧 ready/unknown/failed 先回读原 operation。字段使用现有 collect/confirm/prepare_fields/readback_fields；实际 PR URL、修复总结由 Agent 据实整理，客户验收、审批、版本选择复用有效决定，缺失时集中交接。不得借用 Complete - No Code Change、取消或发布转换跳过正常代码交付路径；未映射状态说明事实和剩余责任，不猜转换 ID。
 
 Jira 补齐和协作材料处理应先于本地 completed；外部结果未知时先恢复原操作并暂停依赖收尾，不能清理恢复材料。确有无法执行的非依赖同步项时，保留真实待办及持久恢复来源，本地和远端结果分别报告。完成预检通过后 advance completed，随即按[清理与退出](../../../../../docs/usage/task-authorization.md#清理与退出)核实持久成果并执行 task 范围预检。原方案已明确授权常规任务清理、实际范围一致且材料保全时复用该确认；无有效授权、未知数据、放弃成果、删除配置或扩大范围时集中请研发决定。清理失败沿原 operation 恢复，不重建操作或删除状态。
+
+### 任务完成后的 TapData 知识整理
+
+完成本单交付与验收后，Agent 在收尾结果中判断是否有值得沉淀到 `tapstate/wiki` 的 TapData 项目知识。代码任务以实际合入版本和验收证据为依据，其他任务使用已验证的交付成果。通过 [tapdata-wiki](../../tapdata-wiki/SKILL.md) 核对已有条目，优先补充现有文档。可复用的行为、操作、配置约束或排障经验才形成候选。已有条目覆盖且仍准确时简要说明理由。资料不足时列出待核实的点。Wiki 判断与研发决定独立于 Jira 流转、工位完成和清理。
+
+有候选时，Agent 先起草可审阅的正文或替换段落，随现有交接给出 `tapstate/wiki` 目标路径、适用版本、已核验依据和仍未知的范围。研发核实草稿后决定入库、暂缓或跳过。确认入库后按 Wiki 仓库规则和授权提交该草稿供审查，并回读实际结果。等待决定、暂缓或跳过时，在现有收尾交接中保留相应结论和已有草稿，草稿及其依据未变化时复用原决定。

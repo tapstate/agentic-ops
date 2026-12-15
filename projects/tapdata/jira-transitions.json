@@ -1,4 +1,28 @@
 {
+  "external_backfill_values": {
+    "defect_fix": ["issue_classification", "root_cause_category", "module", "tester", "test_can_be_automated", "original_pr_url"],
+    "feature_change": ["original_pr_url"]
+  },
+  "external_backfill": {
+    "defect_fix": {
+      "issue_analysis": "issue_analysis",
+      "fix_details": "fix_details",
+      "test_evidence": "fix_details",
+      "customer_impact": "fix_details"
+    },
+    "feature_change": {
+      "issue_analysis": "issue_analysis",
+      "fix_details": "fix_details",
+      "test_evidence": "fix_details",
+      "customer_impact": "fix_details"
+    },
+    "general_task": {
+      "issue_analysis": "customfield_10092",
+      "fix_details": "customfield_10093",
+      "test_evidence": "customfield_10093",
+      "customer_impact": "customfield_10093"
+    }
+  },
   "schema_version": 1,
   "coverage": {
     "source_refs": [

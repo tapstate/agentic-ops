@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "owner": "workflow/jira_backfill.py",
+  "path": ".agenticops/jira-backfill.json",
+  "operation_kind": "merged",
+  "recovery": "jira_status.py merged-readback",
+  "cleanup": "station clean"
+}

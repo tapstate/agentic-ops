@@ -2,6 +2,59 @@
 
 quality.py 的 status/apply 默认省略完整 context、方法定义和历史发布正文／快照，保留检查项、确认交接、阻塞及精确下一动作；使用 `status --full` 查看完整报告。内部判定、事件和写入载荷不变。程序消费完整报告时显式使用 `--full`，不得重试已成功 apply 只为获取详情。
 
+## 接手已有成果时核对验收
+
+当前 run 使用 `quality.py checklist --issue-key <key> --input <材料.json>`，输入可省略，提供时使用 `{"jira": 原生快照}`。检查复用原 run 的验收记录、提审和交付核验。空闲工位可用同一入口核对独立会话的成果。先从 Jira 和原生 Git、GitHub、CI 工具取证，再提供下列 JSON。只有原始对象实际可回查时才登记来源。命令只读，返回每项证据状态和各动作的 `blocking` 清单。它不创建 run、执行测试、变更 Draft 或流转 Jira。
+
+整理接手信息时，使用报告的 `handoff` 区分 Jira 观察、本地 run 和本次清单采用的质量规则。Jira 观察含状态、经办人显示名、来源、回读时间与字段更新时间，缺失信息显示为空。独立成果的本地 run 为空，已有 run 的阶段与接管版本按原记录显示。规则修订和摘要标识本次核验的有效规则，历史执行版本和 Jira 服务端规则仍按各自原证据核对。候选和待办沿用报告已有的仓库、检查项及各动作阻断信息。
+
+| 外部材料字段 | 内容 |
+| --- | --- |
+| `jira` | 同站点工作项原生 `issue` 和 `source_ref`。至少保留 `id`、`key`、`fields.project`、`issuetype`、`assignee` 和明确返回的 `issuelinks`，按关联 Test 合同提供 `linked_test_details`。 |
+| `repositories` | 所有关联变更线。每项有 `repository`、真实 `work_branch`、`base_branch`、完整 `base_sha`、`head_sha`、`source_ref`。真实核对目标基线被包含后再提供 `target_contained` 和 `target_check_ref`。`pr` 对象保留 GitHub 仓库、Head 仓库、ref、SHA、PR 编号、URL、`OPEN` 或 `MERGED`、`draft` 和来源。从同一 Head 的原生回读补 `checks`、`verification_summary`（正文 Head SHA、正文来源和实际场景报告核对来源）、`review`（当前 Head、审批状态和来源）及合并证据。尚无 PR 时只补独立事实。 |
+| `scope` | `intent`、`customer_impact`、`source_ref`，以及研发认可的 `delivery_targets`（`owner/repo@目标分支`）。`output.kind` 选 `code`、`repository_output`、`independent_output` 或 `artifact`，按项目类型匹配。独立成果带 SHA-256；构建产物另带实际加载和发布位置证据。 |
+| `scope.criteria` | 每项保留 `id`、`kind`、`assertion`、`case_ref`、`case_version`、`method`、`environment`、`target`。独立产物使用空 `target`，修复前复现绑定历史基线。项目配置决定适用的 Bug 复现、修复与回归等场景。现有 IT 计划按交付线放在 `scope.verification_facts`，原验证报告放在 `verification[交付线].local/ci`，沿用项目验证计划和报告契约。结构化报告另核对各依赖候选版本和 CI 实际 checkout。 |
+| `observations` | 每项是 `criterion_id` 和现有质量契约的 `execution`。其他候选 SHA 用 `execution.dependency_revisions` 记录。已有可核查的隔离范围时，在验收项记录 `dependency_targets` 和 `dependency_scope_ref`，否则默认核对各候选。自动化报告附实际 `counts`，CI 另带 run、attempt、Head 和实际 checkout 来源。每项提供最近的适用执行，历史原件保留。 |
+| `scope_confirmation`、`acceptance_confirmation`、`test_confirmations` | 引用实际研发决定或请研发确认对应清单摘要，使用 `{"digest": "当前摘要", "proof": {"actor": "Jira accountId", "source": "user_message", "reference": "决定来源", "at": "带时区确认时间"}}`。关联 Manual/Unit 的确认按验收项 ID 传入 `test_confirmations`。候选变化后旧成果确认失效。 |
+
+部分事实缺失时可先生成清单，继续可独立的准备。已有执行仍满足候选、用例、环境和依赖时直接采用。报告无法登记和真实缺测分别显示。需要做真实 GitHub 提审或 Jira 状态转换时，沿项目现有授权和写入入口。已有正常 run 的阶段和实际推进合同见下文。
+
+### 接手已合并的 Jira 交付
+
+从 Jira 的任务范围、PR 关联和 GitHub 原生回读整理全部必需交付项。每项保留仓库、目标分支、最终 Head、实际合并提交和 `merged_at`。范围有歧义时由研发核对。一个 PR 先合入时独立补录已核实的资料，整单状态等所有必需交付达到条件后推进。
+
+`jira_status.py merged-plan --issue-key <key> --input <文件>` 接受 `snapshot` 和 `acceptance`。前者是本次同连接 Jira 快照，包括实时状态、transitions.fields、字段元数据、当前用户、更新时间和归属标记。后者复用外部验收清单的范围、关联 PR、质量证据与实际确认，Jira 数据统一取本次 `snapshot`。同仓、同目标分支有多条必需 PR 时，各 `repositories` 元素使用 `delivery_target: owner/repo@目标分支#PR编号`，范围、用例及报告沿用该标识。无活动 run 时可直接使用。原工位有同一任务时继续核对归属及当前候选。
+
+最终 PR Head 的 CI 报告和实际合并版本的本地报告分别按各自的提交和依赖核对。合并树不同的场景须有实际合并版本的结构化本地验证和受影响用例证据，最终 Head 的 CI 可继续证明提审候选。只有经查证的条件跳过可通过 `pr.checks.jobs` 提供名称与原生结论，并以 `pr.checks_confirmation` 关联清单返回的当前摘要和经办人实际决定。失败与未知保持阻塞。
+
+计划返回 `blockers`、`missing_fields`、字段补齐指引及当前能执行的映射转换。先补查 `unread` 字段，再按事实来源补齐实际空值或更正错误内容。对照 Jira 已登记的修复方案、测试证据和客户影响，只追加缺少的部分。补录可独立执行，回读后重新计划。还在 `Analyzed`、`In Progress` 或 `Tests Passed` 时，沿项目映射和实时表单逐步推进至 `Merged`，每一步写后回读。从 `Analyzed` 启动的 Jira 转换复用已验收成果，空闲工位保持原状。适用的必要项目字段和 Jira 表单必填字段都检查。TapData 缺陷的发布修复线用 `scope.delivery_versions[目标分支]` 记录经确认的 `fix_version_ids` 和 `source_ref`，实际 Jira `fixVersions` 必须包含这些 ID。仅开发线的计划版本沿用项目规则。
+
+同一任务已有工位 run 时，最终转换沿用受管任务的完成判定。`local_completion` 一次列出待核实的质量处置、评审、CI 或修复线回执。Jira 字段仍可独立补录。Jira 已达 `Merged` 时，`local_completion.next_action` 指明继续补齐，或使用 `task.py advance` 完成本地结算。原 run 已完成且工位有对应的已验证转换回执时，提供最新 Jira 快照即可复查状态和字段。
+
+#### 已合并 TapData 缺陷的发布线影响
+
+从外部成果接手时，develop 已合并和 Jira 已有影响版本仍须核对发布线覆盖。按[开 PR 前的版本影响分析](../../projects/tapdata/runbooks/build-test-and-local-run.md#开-pr-前的版本影响分析)查明范围，优先复用 Jira 中已有的分析、实际发行版本来源以及经研发确认的回补决定。把证据和处置留在现有 Jira 交接材料，并在 `merged-plan` 的顶层输入提供 `release_impact`。
+
+- `coverage` 说明查了哪些发行线和适用版本，`source_ref` 指向可回查的分析。`basis` 至少包含一条 `{kind: "release_ref", ref, revision, source_ref}` 固定发行线的完整 SHA，或 `{kind: "release_inventory", source_ref}` 的直接发行清单依据。
+- `affected_version_ids` 列出本单已确认且应在 Jira `versions` 回读的版本 ID，`unresolved` 列出尚待核实的范围。`decision` 填 `backport`、`no_backport` 或 `pending`，分别表示需回补、经确认无需或无需继续回补、待决定。`required_targets` 沿用外部验收交付项标识列出必须回补的目标，`disposition` 说明回补处置及理由。仅核对 develop、尚未排期或不知道客户使用情况时，如有未核实的影响范围要明确列出。
+- `confirmation` 使用 `release_impact.digest` 和实际研发决定的来源，沿用上文的确认格式。影响分析的补录和确认独立于已有质量报告与验收。需回补的目标仍须核验实际合并及修复版本回读。
+
+计划始终展示适用的 `release_impact`。缺项只暂停整单 `Merged` 转换和该接续计划中的待完成动作，既有上游转换和独立补录可继续。已回读为 `Merged` 或已完成的历史事实照常保留，剩余影响分析在当前交接中披露。
+
+在当前会话交接剩余事项时，沿用[工位收尾提示](task-authorization.md#工位收尾提示)及用户本次选择。
+
+计划为 `ready` 时加入稳定 `operation_id`、`plan_digest` 和绑定该摘要的实际写入授权 `authorization`，调用 `merged-prepare`。这一步以同一批原生事实重新核验交付范围、证据、Jira 当前值和归属，并保存本次转换意图。Agent 发送前核对返回的 `conditions`，仅调用返回的 `transition`，再通过 `merged-readback` 输入原操作 ID 和新快照。若结果未知，先回读原操作；只有明确未执行且原状态仍在时才能结清为 `not_written`。Jira 已达终点时返回 `already_merged`。`task.py next` 和任务进度沿用同一 run、工位和交付的已验证回执；Jira 当前状态仍以实时回读为准。
+
+### 独立补录 Jira 事实
+
+可在质量待验时补录已核实的问题分析、修复内容、测试证据和客户影响。没有活动 run，或已核验归属的当前 run，都可用以下命令。流转表单的待决字段仍使用同页的字段采集入口。
+
+1. 用 `jira_status.py backfill-plan --issue-key <key> --input <文件>` 预览。输入 `snapshot` 包含原生 Jira 任务、同连接 `current_user`、当前 `updated`、四项归属标记、编辑字段元数据和 REST v3 ADF 字段原文。`facts` 按 `issue_analysis`、`fix_details`、`test_evidence`、`customer_impact` 提供 `[{"text": "已核实内容", "source_ref": "可回查来源"}]`。实际字段由项目配置决定，缺字段可编辑信息时单独报告。
+2. 研发确认本次预览后，重新读取当前字段，加入 `plan_digest`、绑定该摘要的 `authorization` 和稳定 `operation_id`，调用 `backfill-prepare`。同一活动 run 可以在等待验收时独立补录已授权的事实，写前核对当前 Jira 登录身份和四项接管标记。存在未回读的 Jira 写入时先核实原操作。有其它接管标记时沿[现有归属核验](#四项接管标记)提供实际交接和停写依据。程序准备字段追加、固定原文并保存意图。`native_request` 一次性返回，重复准备只返回原状态。Agent 发送前依返回的 `conditions` 核对同一任务身份、最新 `updated`、原字段及接管标记。当前 Jira 编辑接口无已验证的原子条件更新，存在同时编辑者时须先协调停写。
+3. 使用原生 Jira 字段编辑后回读，调用 `backfill-readback`，输入原 `operation_id` 和同站点、ID、类型的新 `snapshot`。结果未知先回读原操作，只有明确未执行且读到原字段时才能结清为 `not_written`。独立补录和合并状态转换的回执随工位保存，跨兼容升级按原编号恢复。在途操作先回读再接管或清理。目标版本未声明该回执合同时，先在现版核实并清理该回执再切换。审批、流转及受控版本各有对应入口。
+
+`values` 可按项目允许的逻辑字段提供 `{"value": "Jira 原生值", "source_ref": "决定或事实来源"}`，例如确认后的分类、模块、验收人或实际 PR 链接。补录只填经回读确认的空值；已有不同值时，由研发沿现有字段确认入口决定。多个必需 PR 的证据可一并追加到 Fix Details，原 PR URL 按实际确定的主 PR 记录。
+
 ## Jira 原生工具选择与认证
 
 Jira 操作优先使用 MCP。已核实连接器不支持某项操作、必填参数或原始字段表示时，直接使用 Jira REST API 完成该项，不要求每次先调用失败，也不重复索取已覆盖操作的授权；其它受支持操作继续使用 MCP。认证失败、权限不足和结果未知不等于能力缺失：401/403 先处理认证或权限，未知写入按下述合同恢复，不能换工具绕过原操作的保护。工具替换不改变任务归属、审批、写入范围及成果核验要求，不新增产品 Jira 客户端。
@@ -451,6 +504,8 @@ Q4 有效确认并进入 `ci_validation` 后，以 `tests_passed` 节点执行�
 
 项目可在 `jira.status_sync.allow_accepted_it_without_test` 显式启用充分 IT 验收路径（默认关闭，TapData 启用）。仅原生回读确认无关联 Test，且全部计划场景框架支持、无需手动替代、当前完整 SHA 的本地和 CI 材料有效、逐场景及逐用例全部 PASS（非零用例，无失败/错误/跳过）、同仓同 scope 的 Unit 或 integration 检查项及 Q4 有效接受时，不要求额外创建 Test。复用现有计划、执行和用户决定，不新增豁免登记。已有 Test、未知或损坏链接仍完整核验；不适用、风险接受、缺测和失效材料不能替代充分 IT。该条件只作用于当前准入，不改质量规则快照或历史事件，原 run 的有效确认继续复用；PR Checks、Jira 转换表单及服务端 Validator 仍独立核验。
 
+正式工位与外部成果清单使用同一充分 IT 判定。修复前复现仍按其原验收预期审核，充分 IT 采用修复后检查项覆盖当前候选。TapData 的 `Tests Passed` 另按项目配置反映 Jira 服务端 Test 关联要求。Story 需要关联 Test，带 `T3` 标签的缺陷需要关联 Test 或具备已批准且符合条件的例外。需手动验收的场景继续核对 Manual Test、实际执行和研发确认。字段补录仍可独立处理，Jira 流转成功以原生回读为准。
+
 `linked_test_details` 在存在关联 Test 的 Tests Passed 或 PR Ready 核对时必需：它是 Agent 从 Jira/Xray Test Details 读取的事实，不由 AgenticOps 推断或写入。无法读取时，工具会要求用户提供关联 Test key、Test Type、用例版本引用和 Jira 来源。`Manual`、`TapTest`、`Unit` 是当前受管类型；`TapCE` 显式忽略但不算通过。若只有 TapCE、类型不支持、关联缺失或 Jira Validator 仍要求 TapCE，用户调整 Jira 或验收方案后重新读取并重做预检；不得盲目重放已经发起的 Jira 状态转换。
 
 ```sh
@@ -699,6 +754,10 @@ TapData 评论面向研发、测试和审查人。首次接管、方案确定或
 `publication_body` 是简短素材。Agent 结合真实事实形成普通 `draft`（不绑定单一 checkpoint），复用有效授权沿 confirm/prepare_write、原生写入及 receipt/readback；同一条正文已核验的评论可覆盖多个有效确认。每个确认沿 quality apply 的 `publication_decision` 保存 `checkpoint`、status 返回的 `publication_snapshot`（输入键为 `snapshot`）、`reason`、`source_ref`，合并已发布评论时另带 `publication_id`。无新增信息省略该 ID，记录具体理由和可核验依据；它表示无需新评论，不冒充 published。确认或证据变化后重新评估；用于正文核验的在途评论必须先核实原操作；仅投递通知的未知结果单独保留同步待办。内部记录继续使用原质量日志，不新增台账。
 
 方案确认后、实施前同步 Issue Analysis；修改形成且首轮验证后同步阶段性 Fix Details，明确待验收，最终验收或 CI 结论变化后更新。字段采集不是同步成功：先读取完整原值，保留人工内容并形成 proposals，复用有效决定 confirm，再执行 `jira_status prepare_fields --checkpoint <节点> --input <文件>`。输入复用 snapshot/proposals，增加稳定 operation_id；返回 native_request 后由 Agent 原生写入，保存原操作并执行 `readback_fields`，输入带原 operation_id 和原生 snapshot。所有入口均带 issue-key、expected-run-id、dir。明确未写入时可向 readback_fields 提交 result=not_written，snapshot.operation_result 须包含原 operation_id、effect=not_written 和 source_ref，并核验原写前值；只有明确拒绝才能解除未知，不能从未查到推断。回读仅验证原全文，不将旧操作成功解释为当前方案已同步；待办按当前材料判断新鲜度。字段缺值、仅 ID 或无法表示完整富文本时先补查，不当空值覆盖。普通文本保持真实原生值；含媒体或格式结构的字段须使用可保留结构的原生表示，不自行扁平化。
+
+由状态转换的缺项接续字段确认时，在 `collect`、`confirm` 和 `prepare_fields` 的输入 JSON 根层传入 `prepare` 返回的 `trigger`，使用同一原生转换表单和对应检查点。独立补齐其他字段时省略 `trigger`。
+
+转换后回读原操作时，从 `prepare` 保留的 `request.inputs` 获取全部字段 ID，和任务状态一起读取。完成转换后原表单可能已不可用，不能从下一张转换表单推断原字段为空。补齐回读仍使用原 operation_id。
 
 字段或评论失败只暂停依赖的同步，继续无依赖研发；创建响应丢失先按原意图、目标、作者、正文及返回 ID 定位，无法唯一定位时保留未知，不重发。新操作和旧记录沿所属入口恢复，不修改旧事件或旧正文。跨工位需要的当前方案、实际成果、源码与证据引用保存在 Jira 字段和既有持久接续材料，不能仅留本机路径；清理前核验可取回性。评论简化不改变 Q1—Q6、状态转换、PR Ready 或成果保全要求。
 

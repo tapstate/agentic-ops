@@ -1,4 +1,22 @@
 {
+  "external_acceptance": {
+    "schema_version": 1,
+    "required_criteria": {
+      "code": [
+        "outcome"
+      ],
+      "repository_output": [
+        "outcome"
+      ],
+      "independent_output": [
+        "outcome"
+      ],
+      "artifact": [
+        "outcome",
+        "artifact"
+      ]
+    }
+  },
   "extends": "quality-feature.json",
   "schema_version": 1,
   "task_classes": ["general_task"],

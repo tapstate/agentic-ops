@@ -18,6 +18,7 @@ metadata:
 | 新接管、同 run 恢复或接管待收尾 | [接管与恢复](references/takeover.md)；跨会话/升级接续使用 [ao-task-resume](../../../../skills/shared/ao-task-resume/SKILL.md) | 分类、归属、完整工程基线、原操作和同步待办均已核验；接管不是任务完成 |
 | 准入、源码分析、方案或范围返工 | [准入与设计](references/design.md) | 确认实施方案、验收方案和动作授权；按任务类型绑定现役检查点 |
 | Jira 字段/状态同步、实现验证、PR/CI、审查返工与完成 | [实施与交付](references/delivery.md) | 逐仓当前版本的真实证据、回读和剩余事项；预检不等于提审完成 |
+| 已完成任务的知识整理 | [任务完成后的 TapData 知识整理](references/delivery.md#任务完成后的-tapdata-知识整理) | 核对 `tapstate/wiki` 已有条目，有候选时由 Agent 起草并交研发核实入库 |
 | 清理、退出或归档失败恢复 | 本页下方清理约束及[清理与退出](../../../../docs/usage/task-authorization.md#清理与退出) | 成果保全、资源与任务占用分别核验，沿原操作收尾 |
 
 新任务的 `task.py takeover --issue-key` 参数、准入和顺序按接管资料与绑定版本 CLI help；恢复不得借新 run 绕过旧在途操作。新工作段先回读 Jira 任务归属与本地占用；当前动作不明确时先只读核验，不能默认重新接管或清理。

@@ -1,4 +1,42 @@
 {
+  "external_acceptance": {
+    "schema_version": 1,
+    "required_criteria": {
+      "code": [
+        "behavior",
+        "regression"
+      ],
+      "repository_output": [
+        "outcome"
+      ],
+      "artifact": [
+        "behavior",
+        "regression",
+        "artifact"
+      ]
+    },
+    "jira_approvals": {
+      "story_test_review": {
+        "actions": [
+          "tests_passed",
+          "pr_ready",
+          "delivery"
+        ],
+        "values": [
+          "Approved"
+        ]
+      },
+      "customer_acceptance": {
+        "actions": [
+          "delivery"
+        ],
+        "values": [
+          "Accepted",
+          "Accepted with Disclosed Limitations"
+        ]
+      }
+    }
+  },
   "schema_version": 1,
   "contract_revision": 5,
   "change_only_verification": ["ci"],

@@ -59,7 +59,7 @@ def _details(document, withdrawn_keys):
     return by_key, problems
 
 
-def accepted_it(model, report, ctx, rules):
+def accepted_it(model, report, ctx, rules, *, ci_ctx=None):
     """Reuse current IT evidence and real acceptance; never infer external Test facts."""
     from workflow import quality, verification, it_manual
     point = report.get("checkpoints", {}).get(acceptance_checkpoint(rules), {})
@@ -70,12 +70,16 @@ def accepted_it(model, report, ctx, rules):
     rows = verification.plan_rows(rules, ctx)
     if not rows or not (rules.get("verification_plan") or {}).get("case_coverage"):
         return False
-    if verification.problems(model, ctx, ["local", "ci"], rules):
+    ci_ctx = ctx if ci_ctx is None else ci_ctx
+    if verification.problems(model, ctx, ["local"], rules) or verification.problems(model, ci_ctx, ["ci"], rules):
         return False
     policy = it_manual.config(rules)
-    for item_id in point["due"]:
-        item = report["items"][item_id]
-        if (item["plan"].get("method") not in ("unit", "integration") or item["plan"].get("timing") != "after_fix"
+    # Q4 is cumulative. Its before-fix items remain required by Q4, but cannot prove
+    # that the candidate passed an integration scenario.
+    candidate_items = [report["items"][key] for key in point["due"]
+                       if report["items"][key]["plan"].get("timing") == "after_fix"]
+    for item in candidate_items:
+        if (item["plan"].get("method") not in ("unit", "integration")
                 or item["plan"].get("expected_result") != "PASS"
                 or not quality.item_accepted(item, ("accept",))):
             return False
@@ -87,13 +91,13 @@ def accepted_it(model, report, ctx, rules):
         revision = ctx["repositories"][repo].get("live_revision", "")
         if not quality.exact_commit(revision):
             return False
-        if not any(report["items"][i]["plan"].get("repository") == repo
-                   and report["items"][i]["plan"].get("scope") == scope
-                   and report["items"][i]["plan"].get("target_revision") == revision for i in point["due"]):
+        if not any(item["plan"].get("repository") == repo and item["plan"].get("scope") == scope
+                   and item["plan"].get("target_revision") == revision for item in candidate_items):
             return False
         for kind in ("local", "ci"):
             data = model.get("verification", {}).get(repo, {}).get(kind, {}).get("data", {})
-            if data.get("target_revision") != revision:
+            verified_revision = ci_ctx["repositories"][repo]["live_revision"] if kind == "ci" else revision
+            if data.get("target_revision") != verified_revision:
                 return False
             results = [r for r in data.get("results", [])
                        if r.get("scope") == scope and r.get("level") == row["level"]]
@@ -106,9 +110,10 @@ def accepted_it(model, report, ctx, rules):
                 return False
             coverage = result.get("case_coverage", {})
             cases = coverage.get("cases", [])
+            observed_ids = {case.get("id") for case in cases}
             if (coverage.get("status") != "covered" or coverage.get("framework_supported") is not True
-                    or len(cases) != len(row["cases"])
-                    or {c.get("id") for c in cases} != {c["id"] for c in row["cases"]}
+                    or len(observed_ids) != len(cases)
+                    or not {c["id"] for c in row["cases"]} <= observed_ids
                     or any(c.get("status") != "written" or c.get("result") != "PASS"
                            or not c.get("case_ref") or not c.get("report_ref") for c in cases)):
                 return False
@@ -130,7 +135,15 @@ def acceptance_tests(base, task, document, rules):
     from workflow import jira_status, quality
     withdrawn, status_boundaries = withdrawal_test_scope(base, task)
     withdrawn_keys = {key for keys in withdrawn.values() for key in keys}
-    original = linked_tests(document, task["issue_key"], rules, withdrawn_keys)
+    def sufficient_it():
+        if jira_status.config(base, task).get("allow_accepted_it_without_test") is not True:
+            return False
+        state = quality.load(base, task)
+        ctx = quality.context(base, task)
+        report = quality.report(state, rules, ctx, base=base, task=task)
+        return accepted_it(quality.replay(state), report, ctx, rules)
+
+    original = linked_tests(document, task["issue_key"], rules, withdrawn_keys, sufficient_it=sufficient_it)
     stale = []
     received_at = datetime.now(timezone.utc)
     for test in original[1]:
@@ -141,16 +154,7 @@ def acceptance_tests(base, task, document, rules):
             stale.append("共享 Test %s 须使用本次撤回后采集的 Jira 状态" % key)
     if stale:
         return original[0] + stale, original[1], original[2]
-    if not original[0] or not (rules.get("verification_plan") or {}).get("case_coverage"):
-        return original
-    effective = rules
-    if jira_status.config(base, task).get("allow_accepted_it_without_test") is True:
-        state = quality.load(base, task)
-        ctx = quality.context(base, task)
-        report = quality.report(state, rules, ctx, base=base, task=task)
-        if accepted_it(quality.replay(state), report, ctx, rules):
-            effective = dict(rules, pr_ready=dict(rules.get("pr_ready", {}), require_linked_test_tasks=False))
-    return linked_tests(document, task["issue_key"], effective, withdrawn_keys)
+    return original
 
 
 def plan_test_coverage(items, dependencies):
@@ -222,7 +226,28 @@ def withdrawn_test_ownership(base, task, state=None):
     return withdrawal_test_scope(base, task, state)[0]
 
 
-def linked_tests(document, issue_key, rules, withdrawn_keys=()):
+def verified_without_test_links(links, issue_types, withdrawn_keys):
+    """Require complete links when proving that there is no Test to validate."""
+    for link in links:
+        endpoints = [link[key] for key in ("inwardIssue", "outwardIssue") if key in link]
+        if not endpoints:
+            return False
+        for target in endpoints:
+            if not isinstance(target, dict) or not _text(target.get("key")):
+                return False
+            key = target["key"].upper()
+            if not valid_test_key(key):
+                return False
+            if key in withdrawn_keys:
+                continue
+            fields = target.get("fields")
+            kind = fields.get("issuetype") if isinstance(fields, dict) else None
+            if not isinstance(kind, dict) or not _text(kind.get("name")) or kind["name"] in issue_types:
+                return False
+    return True
+
+
+def linked_tests(document, issue_key, rules, withdrawn_keys=(), *, sufficient_it=None):
     """返回 (problems, managed, ignored)。
 
     ``linked_test_details`` 是 Agent 从 Jira/Xray 读取后随快照提供的事实，不是本地
@@ -264,7 +289,7 @@ def linked_tests(document, issue_key, rules, withdrawn_keys=()):
             if key in withdrawn_keys:
                 continue
             target_fields = target.get("fields")
-            issue_type = (target_fields or {}).get("issuetype") if isinstance(target_fields, dict) else None
+            issue_type = target_fields.get("issuetype") if isinstance(target_fields, dict) else None
             if not isinstance(issue_type, dict) or issue_type.get("name") not in issue_types:
                 problems.append("关联任务 %s 不是允许的测试任务类型（期望 %s）" %
                                 (target.get("key") or "未知", "、".join(sorted(issue_types))))
@@ -272,9 +297,14 @@ def linked_tests(document, issue_key, rules, withdrawn_keys=()):
                 continue
             candidates[key] = target
 
-    # 只有显式 false 才免除独立 Test；链接事实缺失或已有链接损坏仍不能放行。
+    # 只在实际链接无受管 Test 且结构可核实的场景复用充分 IT。
     if not candidates and (rules.get("pr_ready") or {}).get("require_linked_test_tasks") is False:
         return problems, [], []
+    if not candidates and not problems and sufficient_it:
+        if not verified_without_test_links(links, issue_types, withdrawn_keys):
+            return ["无法从当前 Jira 链接确认无关联 Test；请核对关联对象、任务类型及测试关系。"], [], []
+        if sufficient_it():
+            return [], [], []
     detail_by_key, detail_problems = _details(document, withdrawn_keys)
     problems.extend(detail_problems)
     if detail_by_key is None:

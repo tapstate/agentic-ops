@@ -364,6 +364,47 @@ class StationTests(unittest.TestCase):
         current = task_store.read_task(self.ws)
         self.assertEqual(current["task_repositories"]["tapdata/tapdata"]["deliveries"], [])
 
+    def test_discover_existing_draft_after_takeover_keeps_run_and_frozen_base(self):
+        from workflow import station_source
+        self.prepare_engineering()
+        task = self.takeover()
+        task["stage"] = "task_intake"
+        task_store.write_task(self.ws, task)
+        frozen = task["engineering_baseline"]
+        branch = "developer/custom/draft.7"
+        self.git(self.seed, "checkout", "-b", branch)
+        (self.seed / "file.txt").write_text("external work\n")
+        self.git(self.seed, "commit", "-am", "external work")
+        head = self.git(self.seed, "rev-parse", "HEAD")
+        self.git(self.seed, "push", str(self.remote), branch)
+        name = "tapdata/tapdata"
+        pr = {"number": 76, "url": "https://github.com/tapdata/tapdata/pull/76", "repository": name,
+              "head_repository": name, "base_ref": "develop", "head_ref": branch, "head_sha": head,
+              "state": "OPEN", "draft": True, "source_ref": "fixture:github/pr/76"}
+        args = (self.ws, task["issue_key"], task["run_id"], task["_revision"], "op-scope-draft", name,
+                branch, "develop", ["file.txt"], "unit tests")
+        with self.assertRaisesRegex(ValueError, "远端分支 Head"):
+            station.scope_change(*args, "a" * 40, pull_request=dict(pr, head_sha="a" * 40))
+        station.scope_change(*args, head, pull_request=pr)
+        current = task_store.read_task(self.ws)
+        self.assertEqual(current["run_id"], task["run_id"])
+        self.assertEqual(current["engineering_baseline"], frozen)
+        self.assertEqual(current["repositories"][0]["pull_request"], "76")
+        snapshot = station_source.prepare_readiness(self.ws, current)["snapshot"]
+        self.assertEqual(snapshot["repositories"][name]["remote_work_sha"], head)
+        (self.seed / "file.txt").write_text("new external candidate\n")
+        self.git(self.seed, "commit", "-am", "changed candidate")
+        self.git(self.seed, "push", str(self.remote), branch)
+        with self.assertRaisesRegex(ValueError, "远端工作分支与接管合同不一致"):
+            station_source.readiness_snapshot(self.ws, current)
+        self.git(self.seed, "push", str(self.remote), "--delete", branch)
+        with self.assertRaisesRegex(ValueError, "远端工作分支与接管合同不一致"):
+            station_source.readiness_snapshot(self.ws, current)
+        current["stage"] = "ci_validation"
+        task_store.write_task(self.ws, current)
+        receipt = station.scope_change(*args, head, pull_request=pr)
+        self.assertEqual(receipt["status"], "done")
+
     def test_external_continuation_across_epochs_needs_no_old_runtime(self):
         self.prepare_engineering()
         old = self.git(self.seed, 'rev-parse', 'HEAD')

@@ -66,11 +66,12 @@ def takeover(base, request, operation_id, expected_revision):
             runtime = Path(base) / station_layout.station_name(base, "task-runtime")
             if runtime.is_symlink() or not runtime.is_dir() or any(runtime.iterdir()):
                 raise ValueError("接管前 runtime 必须为空；保留残留，尚未创建操作")
-        from workflow import station_takeover, jira_ownership, task_handoff
+        from workflow import station_takeover, jira_ownership, task_handoff, jira_backfill
         snapshot = request.get('jira_snapshot', {})
         repair_handoff = None
         def prepare_request():
             nonlocal repair_handoff
+            jira_backfill.require_no_pending(base)
             repair_handoff = task_handoff.takeover_binding(base, issue, request['task_class'], snapshot,
                                                          request['version'], request.get('explicit_branches', {}))
             jira_ownership.preflight(base, issue, snapshot, request['task_class'], repair_handoff)
@@ -214,7 +215,8 @@ def takeover(base, request, operation_id, expected_revision):
         return operation
 
 
-def scope_change(base, issue, run_id, revision, operation_id, name, work_branch, target_branch, scope, verification, expected_head=None):
+def scope_change(base, issue, run_id, revision, operation_id, name, work_branch, target_branch, scope, verification,
+                 expected_head=None, *, pull_request=None):
     with task_store.task_state_lock(base):
         task = task_store.check_expected_run(base, issue, run_id)
         previous = operations.read(base)
@@ -234,17 +236,45 @@ def scope_change(base, issue, run_id, revision, operation_id, name, work_branch,
         elif work_branch is None:
             raise ValueError("续办必须明确既有工作分支")
         item = baseline.task_repository(value, name, work_branch, target_branch, scope, verification)
+        frozen_match = bool(continuation and continuation.get("expected_head") == expected_head
+                            and continuation.get("work_branch") == work_branch)
+        if pull_request is not None:
+            from workflow import acceptance_checklist, git_refs, quality
+            candidate = {"repository": name, "work_branch": work_branch, "base_branch": target_branch,
+                         "head_sha": expected_head, "pr": pull_request}
+            if (not isinstance(expected_head, str) or not quality.exact_commit(expected_head)
+                    or (continuation and not frozen_match) or not acceptance_checklist.pr_matches(candidate)
+                    or pull_request.get("state") != "OPEN" or type(pull_request.get("draft")) is not bool):
+                raise ValueError("接手既有 PR 需要同仓开放 PR 的原生回读及当前分支和完整 Head")
+            item["observation"] = {"adopted_head": expected_head, "pr_source_ref": pull_request["source_ref"],
+                                   "results": {"pull_request": str(pull_request["number"]), "ci": None}}
+        if expected_head is not None and pull_request is None and not frozen_match:
+            raise ValueError("续办 Head 必须已在接管时绑定历史基线")
+        request = {"repository": name, "binding": item, "expected_head": expected_head}
+        recovering = previous and previous["operation_id"] == operation_id
+        if recovering and previous["status"] == "done":
+            return operations.begin(base, "scope_change", operation_id, revision, request, run_id)
+        if not recovering and task["_revision"] != revision:
+            raise ValueError("工位 revision 已变化；刷新原任务再登记仓库")
         path = source.repository_path(base, name)
         source.identity(path, value["repositories"][name]["origin"])
         source.require_clean(path)
-        if expected_head is not None and (not continuation or continuation.get("expected_head") != expected_head or continuation.get("work_branch") != work_branch):
-            raise ValueError("续办 Head 必须已在接管时绑定历史基线")
-        if not previous or previous["operation_id"] != operation_id:
+        if pull_request is not None:
+            if task["stage"] not in ("task_intake", "design_review"):
+                raise ValueError("接手既有 PR 只允许在进入实施前登记")
+            remote = source.git(path, "ls-remote", "--refs", "origin", "refs/heads/" + work_branch).stdout
+            if git_refs.parse_head_response(remote, (work_branch,)).get(work_branch) != expected_head:
+                raise ValueError("既有 PR 的远端分支 Head 已变化")
+            # Only fetch the explicitly approved candidate. The frozen base stays intact.
+            source.git(path, "fetch", "--no-tags", "origin", expected_head)
+            if source.git(path, "merge-base", "--is-ancestor", value["repositories"][name]["commit_sha"],
+                          expected_head, check=False).returncode:
+                raise ValueError("既有 PR 候选不包含当前任务工位的冻结基线")
+        if not recovering:
             for ref in ("refs/heads/" + work_branch, "refs/remotes/origin/" + work_branch):
                 result = source.git(path, "rev-parse", "--verify", ref, check=False)
                 if result.returncode == 0 and (expected_head is None or result.stdout.strip() != expected_head):
                     raise ValueError("同名分支已存在；需在接管时明确历史基线和预期 Head")
-        request = {"repository": name, "binding": item, "expected_head": expected_head}
         operation = operations.begin(base, "scope_change", operation_id, revision, request, run_id)
         if operation["status"] == "done":
             return operation
@@ -252,10 +282,7 @@ def scope_change(base, issue, run_id, revision, operation_id, name, work_branch,
         source.identity(path, value["repositories"][name]["origin"])
         source.require_clean(path)
         sha = value["repositories"][name]["commit_sha"]
-        continuation = value["resolution_input"].get("continuations", {}).get(name)
         if expected_head is not None:
-            if not continuation or continuation.get("expected_head") != expected_head or continuation.get("work_branch") != work_branch:
-                raise ValueError("续办 Head 必须已在接管时绑定历史基线")
             sha = expected_head
         from workflow.authorization import revoke_authorization
         revoke_authorization(base, issue, "scope_changed")

@@ -6,7 +6,9 @@
 
 ## 接管完整工程
 
-在已初始化、current=null 且没有未完成操作的工位，先核验 Jira 类型、状态、负责人及产品版本。显式接管：
+TapData 新接管和原 run 续接先原生回读 Jira 类型、状态、负责人、标签、优先级、版本、已链接工作项、当前 `transitions.fields` 和编辑字段。调用 `workflow/jira_status.py intake-check --issue-key <key> --dir <station> --input <jira-snapshot.json>` 一次核对当前状态、适用转换、已填与未读字段及 `Tests Passed` 的 Test 要求。该入口可在创建 run 前使用。已确认的字段直接复用，缺项按所属阶段补齐，先完成可独立的 Jira 补录。
+
+在已初始化、current=null 且没有未完成操作的工位，核验上述结果与产品版本后执行接管。
 
 ```sh
 python3 <agenticops-root>/workflow/task.py takeover \
@@ -214,6 +216,12 @@ python3 <product-root>/workflow/station-clean.py --dir <station> --cancel --oper
 `task.py next` 在 `ci_validation` 阶段同时核对源码洁净、登记工作分支、最终候选的合并 PR 事实、质量验收、CI 和有效方案授权。多个仓库缺失合并事实时一次列出 `awaiting_merge`，`advance_ready` 为 false；PR Ready 表示所有目标 PR 已推进 GitHub Ready for review 并回读确认，不表示已经合并。合并仍需独立明确授权。跟进或恢复时回读全部 PR，确认合并后记录当前候选交付。`next` 随现有完成预检返回 verify_merge、resolve_delivery_blockers 或 sync_jira_then_complete；completed 后返回 cleanup_preflight，不继续机械提示等待合并。先处理 Jira 字段、已映射状态和持久材料，再本地完成并预检清理。外部未知结果先回读，明确未执行的非依赖同步项如实交接；本地完成不等于 Jira 已同步。
 
 预检不写任务、处置或完成证据。`advance` 使用完成判定，清理任务不执行交付验收，并在工位锁内重读当前任务及源码后核验；此前的成功预检不能作为放行令牌。完成写入时才记录最终处置，已有完成凭证的恢复与释放继续核验冻结候选，不重复要求已撤销的实施授权。
+
+### 工位收尾提示
+
+所有必需 PR 已合并时，Agent 在当前工位收尾前核对 Jira 实时状态、字段及证据。有活动 run 时使用 `task.py next` 查看现有待办。外部交付可用 `jira_status.py merged-plan` 做同样的盘点。只在确有剩余事项时，在当前会话集中提示一次。已有授权且具备条件的工作直接处理。用户明确本次暂不处理某项时，在现有交接或收尾结果中记录该项已跳过，继续处理独立事项。同一事项的事实、影响和用户决定未变化时沿用原决定。
+
+提示和是否回应提示是可选的。已跳过的事项按实际未完成报告，依赖该事项的操作仍按项目的验收、归属和写入回读规则执行。工位提示由当前会话展示，Jira 合并记录保留为事实来源。
 
 ## 同周期方案返工
 

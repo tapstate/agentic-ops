@@ -155,6 +155,135 @@ def issue_from(snapshot, issue_key):
     return issue, fields, status
 
 
+def test_link_requirement(rules, fields):
+    """Describe the configured Jira Tests Pass rule from observed issue fields."""
+    from workflow import jira_collect
+    policy = rules.get("attempts", {}).get("tests_passed", {}).get("test_link_requirement")
+    if policy is None:
+        return None
+    issue_types = policy["issue_types"]
+    links = fields.get("issuelinks")
+    has_test = isinstance(links, list) and any(
+        jira_tests.valid_test_key(jira_collect.get(link, direction + ".key"))
+        and jira_collect.get(link, direction + ".fields.issuetype.name") in issue_types
+        for link in links for direction in ("inwardIssue", "outwardIssue"))
+    label = policy.get("label")
+    labels = fields.get("labels")
+    exception = policy.get("exception")
+    if has_test:
+        outcome, reason = "linked", "Jira 已回读关联 Test"
+    elif label and (not isinstance(labels, list) or any(not isinstance(value, str) for value in labels)):
+        outcome, reason = "unread", "Jira 尚未完整回读标签，无法核对 Tests Pass 的 Test 要求"
+    elif label and label not in labels:
+        outcome, reason = "not_required", "当前 Jira 标签不触发 Tests Pass 的 Test 要求"
+    elif exception and approved_test_exception(fields, exception):
+        outcome, reason = "approved_exception", "Jira 已回读符合项目条件的低风险例外"
+    elif not isinstance(links, list):
+        outcome, reason = "unread", "Jira 尚未完整回读已链接工作项，无法核对 Tests Pass 的 Test 要求"
+    else:
+        outcome, reason = "missing", policy["missing_reason"]
+    return {"outcome": outcome, "reason": reason, "source_ref": policy["source_ref"]}
+
+
+def approved_test_exception(fields, rule):
+    from workflow import jira_collect
+    priority = jira_collect.get(fields, "priority.name")
+    if not priority or priority in rule["excluded_priorities"]:
+        return False
+    for key, value in rule["options"].items():
+        observed, current = jira_collect.field_value(fields, key)
+        if not observed or jira_collect.get(current, "value") != value:
+            return False
+    observed, details = jira_collect.field_value(fields, rule["details_field"])
+    return observed and jira_collect.present(details)
+
+
+def test_link_transition_problems(requirement):
+    if requirement and requirement["outcome"] in ("missing", "unread"):
+        return [requirement["reason"]]
+    return []
+
+
+def tests_passed_form_problems(rules, snapshot):
+    rule = rules.get("attempts", {}).get("tests_passed")
+    if not rule:
+        return []
+    form = transition_for(snapshot, rule) or {}
+    return ["Jira Tests Pass 缺少必填字段 %s" % item["name"] for item in
+            missing_fields(snapshot["issue"]["fields"], form, rule.get("native_required_fields", {}))]
+
+
+def decision_checkpoint(trigger, rule):
+    if trigger == "takeover":
+        return "intake"
+    return "pr_review" if rule.get("require_delivery") else "acceptance"
+
+
+def transition_decision_fields(transition, rule, rules):
+    fields = set((transition or {}).get("fields") or {})
+    for logical in rule.get("field_requirements", []):
+        fields.update(rules.get("field_mappings", {}).get(logical, {}).get("aliases", [logical]))
+    return fields
+
+
+def transition_snapshot(snapshot, transition):
+    metadata = snapshot.get("field_metadata", {})
+    form = (transition or {}).get("fields") or {}
+    if isinstance(metadata, dict) and isinstance(form, dict):
+        metadata = {key: value for key, value in metadata.items() if key not in form}
+    return dict(snapshot, transitions=[transition] if transition else [], field_metadata=metadata)
+
+
+def scoped_decision_fields(packet, transition, rule, rules):
+    fields = transition_decision_fields(transition, rule, rules)
+    required = set(rule.get("field_requirements", []))
+    fields.update(key for key, row in packet["fields"].items() if required.intersection(row["logical_keys"]))
+    return fields
+
+
+def intake_check(base, issue_key, snapshot):
+    """Read the current Jira state and due fields before preparing any takeover write."""
+    from workflow import issue_routing, jira_collect
+    profile = project_rules.load_profile(station=base)
+    routing = issue_routing.resolve(profile, issue_key, snapshot)
+    _, fields, status = issue_from(snapshot, issue_key)
+    task = task_store.read_task(base, issue_key)
+    if task is None:
+        task = {"issue_key": issue_key, "run_id": None, "task_class": routing["task_class"],
+                "facts": {"jira_routing": routing}}
+    else:
+        binding = issue_routing.check_task(profile, task, fields)
+        if binding and binding["issue_id"] != routing["issue_id"]:
+            raise ValueError("Jira 接管快照的工作项 ID 与当前 run 不符")
+    rules = config(base, task)
+    forms = snapshot if isinstance(snapshot.get("transitions"), list) else {"transitions": []}
+    applicable = [(key, rule, transition_for(forms, rule)) for key, rule in rules.get("attempts", {}).items()
+                  if status_matches(rule, status["name"], "from")]
+    transitions = {str(row["id"]): row for _, _, row in applicable if row}
+    # Other available moves can use different fields (e.g. cancellation); they are
+    # not intake prerequisites for the mapped action.
+    targeted = dict(snapshot, transitions=list(transitions.values())) if forms is snapshot else snapshot
+    checkpoint = max((decision_checkpoint(key, rule) for key, rule, _ in applicable),
+                     key=jira_collect.CHECKPOINTS.index, default="intake")
+    packet = jira_collect.collect(base, task, checkpoint, targeted)
+    return {
+        "issue_key": issue_key, "run_id": task["run_id"], "task_class": routing["task_class"],
+        "current_status": status["name"], "source_ref": snapshot["source_ref"],
+        "current_actions": [{"trigger": key, "transition_id": str(row["id"]) if row else None,
+                             "form_observed": bool(row and isinstance(row.get("fields"), dict)),
+                             "pending_fields": sorted(transition_decision_fields(row, rule, rules)
+                                                      & set(packet["pending"]))}
+                            for key, rule, row in applicable],
+        "fields": {key: {"required": row["required"], "collect_at": row["collect_at"],
+                         "logical_keys": row["logical_keys"], "metadata_verified": row["metadata_verified"],
+                         "state": "unread" if not row["current_jira_observed"] else
+                                  "present" if jira_collect.present(row["current_jira_value"]) else "empty"}
+                   for key, row in packet["fields"].items()},
+        "pending": packet["pending"], "confirmed": packet["confirmed"], "unknown": packet["unknown"],
+        "tests_passed_test_requirement": test_link_requirement(rules, fields),
+    }
+
+
 def strict_checkpoint_ready(base, task, checkpoint, snapshot=None):
     rules = quality.config(base, task)
     if not quality.enabled(task, rules):
@@ -186,10 +315,14 @@ def tests_passed_ready(base, task, snapshot):
     outcome = quality.checkpoint_outcome(checkpoint)
     if outcome != "accept":
         return False, "quality_not_verified", ["%s 关联用例验收必须由用户确认通过，不能以不适用或风险处置进入 Tests Passed" % checkpoint_id], []
+    status_rules = config(base, task)
     problems, tests, ignored = jira_tests.acceptance_tests(base, task, snapshot, quality_rules)
     problems.extend(jira_tests.confirmation_problems(report, tests, quality_rules))
+    problems.extend(test_link_transition_problems(test_link_requirement(status_rules, snapshot["issue"]["fields"])))
     if problems:
         return False, "linked_test_facts_not_ready", problems, ignored
+    if form_problems := tests_passed_form_problems(status_rules, snapshot):
+        return False, "required_fields_missing", form_problems, ignored
     return True, "", [], ignored
 
 
@@ -260,6 +393,43 @@ def delivery_ready(base, task, trigger, snapshot):
         return False, ["交付事实尚不能核验：%s" % error]
 
 
+def observed_attempts(base, task):
+    """Project both state-transition journals without rewriting the original attempts."""
+    from workflow import jira_backfill
+    attempts = load_state(base, task)['attempts']
+    recorded = attempts.get('merged', {})
+    if recorded.get('outcome') in ('ready', 'unknown', 'failed', 'satisfied', 'succeeded'):
+        return attempts
+    receipt = jira_backfill.verified_merge_for_run(base, task)
+    if receipt is None:
+        return attempts
+    target = config(base, task).get('attempts', {}).get('merged', {}).get('to')
+    if not target:
+        return attempts
+    return dict(attempts, merged={'outcome': 'succeeded', 'readback_status': target,
+                                  'source_ref': receipt['readback_ref'], 'operation_id': receipt['operation_id']})
+
+
+def verified_original_pr(base, task, fields):
+    """A single verified PR URL is a delivery fact, not a new decision."""
+    from workflow import pr_ready
+    candidates = {key for key, row in fields.items() if row["valid_value"]
+                  and row["current_jira_observed"] and "original_pr_url" in row["logical_keys"]}
+    if not candidates:
+        return {}
+    packet = pr_ready.submission_input(base, task)
+    if len(packet["pull_requests"]) != 1:
+        return {}
+    observed = packet["pull_requests"][0]
+    repositories = [row for row in task["repositories"] if row.get("pull_request")]
+    if len(repositories) != 1 or repositories[0]["repository"] != observed["repository"]:
+        return {}
+    rows = pr_ready.submission_status(dict(task, repositories=repositories), packet)
+    if not rows or not rows[0]["confirmed"]:
+        return {}
+    return {key: observed["source_ref"] for key in candidates if fields[key]["current_jira_value"] == observed["url"]}
+
+
 def status_matches(rule, status, direction):
     configured = rule.get(direction, [])
     names = set(configured if isinstance(configured, list) else [configured])
@@ -267,18 +437,15 @@ def status_matches(rule, status, direction):
     return status in names
 
 
-def missing_fields(fields, transition):
-    missing = []
+def missing_fields(fields, transition, configured=None):
+    from workflow import jira_collect
+    required = dict(configured or {})
     screen_fields = transition.get("fields") or {}
-    if not isinstance(screen_fields, dict):
-        return missing
-    for key, metadata in screen_fields.items():
-        if not isinstance(metadata, dict) or metadata.get("required") is not True:
-            continue
-        value = fields.get(key)
-        if value is None or value == "" or value == []:
-            missing.append({"field": key, "name": metadata.get("name") or key})
-    return sorted(missing, key=lambda item: item["field"])
+    if isinstance(screen_fields, dict):
+        required.update({key: metadata.get("name") or key for key, metadata in screen_fields.items()
+                         if isinstance(metadata, dict) and metadata.get("required") is True})
+    return [{"field": key, "name": name} for key, name in sorted(required.items())
+            if not jira_collect.present(jira_collect.field_value(fields, key)[1])]
 
 
 def local_source_available(task, source):
@@ -326,7 +493,8 @@ def guidance_for(fields, rules, task):
 
 @sync_recovery.locked
 def prepare(base, issue_key, trigger, snapshot, operation_id=None):
-    from workflow import repair_delivery
+    from workflow import jira_backfill, repair_delivery
+    jira_backfill.require_no_pending(base)
     task = task_store.read_task(base, issue_key)
     from workflow import station_takeover, quality, external_sync
     if trigger == 'takeover':
@@ -398,6 +566,8 @@ def prepare(base, issue_key, trigger, snapshot, operation_id=None):
                    "form_digest": quality.digest((transition or {}).get("fields", {})),
                    "rule_digest": quality.digest(rule),
                    "decisions": {key: value["digest"] for key, value in state.get("decisions", {}).items() if key in field_keys}}
+        if trigger == "tests_passed" and rule.get("test_link_requirement"):
+            request["jira_test_requirement"] = test_link_requirement(rules, fields)["outcome"]
         if previous and prior_operation == operation_id and previous.get("outcome") != "skipped" and previous.get("request_digest") != quality.digest(request):
             # 到达目标后的回读不重建转换字段，原意图保持可恢复。
             if status["name"] not in previous.get("target_statuses", []):
@@ -485,19 +655,21 @@ def prepare(base, issue_key, trigger, snapshot, operation_id=None):
         record = prepare_transition(record, snapshot, fields, rule, rules, task)
     if operation_id is not None:
         from workflow import jira_collect
-        checkpoint = "intake" if trigger == "takeover" else "pr_review" if rule.get("require_delivery") else "acceptance"
-        packet = jira_collect.collect(base, task, checkpoint, snapshot)
+        checkpoint = decision_checkpoint(trigger, rule)
+        transition = transition_for(snapshot, rule)
+        targeted = transition_snapshot(snapshot, transition)
+        packet = jira_collect.collect(base, task, checkpoint, targeted)
         record["decision_packet"] = packet
-        pending = packet["pending"]
-        unknown = [row for row in packet["unknown"] if row.get("due")]
-        if rule.get("require_delivery"):
-            # 已完成的早期节点不因后续表单变化重复审批；本次表单和显式要求仍须核验。
-            blocking_fields = set((transition_for(snapshot, rule) or {}).get("fields") or {})
-            for logical in rule.get("field_requirements", []):
-                blocking_fields.update(rules.get("field_mappings", {}).get(logical, {}).get("aliases", [logical]))
-            record["blocking_fields"] = sorted(blocking_fields)
-            pending = set(pending) & blocking_fields
-            unknown = [row for row in unknown if not row.get("field") or row["field"] in blocking_fields]
+        blocking_fields = scoped_decision_fields(packet, transition, rule, rules)
+        record["blocking_fields"] = sorted(blocking_fields)
+        reuse = (verified_original_pr(base, task, packet["fields"])
+                 if trigger == "pr_submitted" and record["outcome"] == "ready" else {})
+        if reuse:
+            record["reused_facts"] = reuse
+        pending = (set(packet["pending"]) & blocking_fields) - reuse.keys()
+        record["blocking_pending"] = sorted(pending)
+        unknown = [row for row in packet["unknown"] if row.get("due")
+                   and (not row.get("field") or row["field"] in blocking_fields)]
         # 只阻塞本次外部转换，不阻塞本地研发。
         if record["outcome"] == "ready" and (pending or unknown):
             record.update(outcome="skipped", reason="decision_inputs_pending")
@@ -640,6 +812,10 @@ def main():
     p = sub.add_parser("status")
     p.add_argument("--issue-key", required=True)
     p.add_argument("--dir", default=".")
+    p = sub.add_parser("intake-check", help="接管前只读核对 Jira 状态、当前表单和 Test 要求")
+    p.add_argument("--issue-key", required=True)
+    p.add_argument("--input", required=True)
+    p.add_argument("--dir", default=".")
     for name in ("collect", "confirm", "prepare_fields", "readback_fields"):
         p = sub.add_parser(name)
         p.add_argument("--issue-key", required=True)
@@ -647,6 +823,12 @@ def main():
         p.add_argument("--checkpoint", choices=("intake", "design_review", "acceptance", "pr_review", "transition"), required=True)
         p.add_argument("--input", required=True)
         p.add_argument("--dir", default=".")
+    for name in ("backfill-plan", "backfill-prepare", "backfill-readback",
+                 "merged-plan", "merged-prepare", "merged-readback"):
+        backfill = sub.add_parser(name)
+        backfill.add_argument("--issue-key", required=True)
+        backfill.add_argument("--input", required=True)
+        backfill.add_argument("--dir", default=".")
     p = sub.add_parser("pr-read-request", help="根据提审表单生成定向字段请求")
     p.add_argument("--issue-key", required=True)
     p.add_argument("--expected-run-id", required=True)
@@ -654,6 +836,16 @@ def main():
     p.add_argument("--dir", default=".")
     args = parser.parse_args()
     try:
+        if args.command.startswith(("backfill-", "merged-")):
+            from workflow import jira_backfill
+            result = jira_backfill.command(args.dir, args.issue_key, args.command, args.input)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "intake-check":
+            with task_store.task_state_lock(args.dir, execution=False):
+                result = intake_check(args.dir, task_store.validate_issue_key(args.issue_key), read_input(args.input))
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         task_store.station_project(args.dir)
         issue = task_store.resolve_issue(args.dir, args.issue_key)
         if args.command == "pr-read-request":
@@ -683,10 +875,10 @@ def main():
                 elif args.command == "readback_fields":
                     result = jira_collect.readback_fields(args.dir, task, document)
                 elif args.command == "collect":
-                    result = jira_collect.collect(args.dir, task, args.checkpoint, snapshot, proposals)
+                    result = jira_collect.collect(args.dir, task, args.checkpoint, snapshot, proposals, trigger=document.get("trigger"))
                 else:
                     result = jira_collect.confirm(args.dir, issue, args.expected_run_id, args.checkpoint,
-                        snapshot, proposals, document["field_digests"], document["proof"])
+                        snapshot, proposals, document["field_digests"], document["proof"], trigger=document.get("trigger"))
             elif args.command == "prepare":
                 result = prepare(args.dir, issue, args.trigger, read_input(args.input), args.operation_id)
                 if args.brief and result.get("decision_packet"):
