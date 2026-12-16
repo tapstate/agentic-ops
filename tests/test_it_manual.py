@@ -237,11 +237,11 @@ class ManualClosureTests(unittest.TestCase):
         self.follow['task'].update(assignee_account_id='wrong',manual_tests=[],reason='',dedup_ref='')
         self.follow['tests'][0]['case_version']='stale'
         self.refresh(); problems=self.problems()
-        for word in ('Leon','全部手动','reason','dedup_ref','版本'):
+        for word in (self.policy['assignee_account_id'], '全部手动', 'reason', 'dedup_ref', '版本'):
             self.assertTrue(any(word in p for p in problems),problems)
         self.follow['task']['assignee_account_id']=self.policy['assignee_account_id']
         self.refresh(); problems=self.problems()
-        self.assertFalse(any('Leon' in p for p in problems)); self.assertTrue(problems)
+        self.assertFalse(any('兼容任务未分派' in p for p in problems)); self.assertTrue(problems)
 
     def test_failure_unexecuted_and_risk_acceptance_never_complete_manual_path(self):
         item=self.model['items']['manual-one']
@@ -327,11 +327,11 @@ class ManualClosureTests(unittest.TestCase):
         self.follow['task']['assignee_account_id']='wrong'
         self.refresh()
         view=quality.checkpoint_view(self.model,'q4-acceptance',self.rules,self.ctx)
-        self.assertTrue(any('Leon' in p for p in view['problems']))
+        self.assertTrue(any('兼容任务未分派' in p for p in view['problems']))
         self.follow['task']['assignee_account_id']=self.policy['assignee_account_id']
         self.refresh()
         view=quality.checkpoint_view(self.model,'q4-acceptance',self.rules,self.ctx)
-        self.assertFalse(any('Leon' in p for p in view['problems']))
+        self.assertFalse(any('兼容任务未分派' in p for p in view['problems']))
 
     def test_invalid_jira_list_is_reported_not_crashed(self):
         self.follow['tests'][0]['business_issues']=None
