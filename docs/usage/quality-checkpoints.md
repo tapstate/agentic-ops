@@ -293,7 +293,7 @@ flowchart TD
     B -- 支持 --> C[复用、修改或新增自动化用例并执行]
     B -- 不支持或当前 L3 --> D[关联 Jira Manual Test 与质量检查项]
     D --> E[完成手动验证并按现有验收确认结果]
-    D --> F[按场景去重，复用或新建兼容任务给 Leon]
+    D --> F[按场景去重，复用或新建兼容任务]
     F --> G[关联手动用例及业务任务，回读核验]
     E --> H[Q4 检查手动证据及 Jira 关联]
     G --> H
@@ -302,11 +302,11 @@ flowchart TD
     I --> J
 ```
 
-项目 `verification_plan.case_coverage.mode=jira_manual` 启用当前合同，`manual_levels` 声明当前不支持的级别（TapData 为 L3），`assignee_account_id` 声明 Leon 的已核实账号，`jira_base_url` 声明站点，`acceptance_checkpoint` 复用 Q4。L1/L2 不支持与当前所有 L3 必须采用手动路径。功能任务正常自动化路径仍不强制独立 Jira Test；手动路径始终需要。
+项目 `verification_plan.case_coverage.mode=jira_manual` 启用当前合同，`manual_levels` 声明当前不支持的级别（TapData 为 L3），`assignee_account_id` 声明框架兼容任务负责人的已核实账号（TapData 当前为 Hardy），`jira_base_url` 声明站点，`acceptance_checkpoint` 复用 Q4。L1/L2 不支持与当前所有 L3 必须采用手动路径。功能任务正常自动化路径仍不强制独立 Jira Test；手动路径始终需要。
 
 Q2 每个适用级别列出逐用例计划。框架不支持的每个 case 通过 `manual_item` 引用已有质量 item，方式为 `manual`、本仓修复后 Q4、预期 PASS；可先使用 proposed 创建意图，不要求未来的 Test key 和执行结果。创建或关联真实 Manual Test 后，补入 item 的 `case_ref`（Jira key）及 `case_version`，沿现有 item/execute/decide 记录当前完整 SHA 的执行证据与真实用户确认。没有手动执行、失败、跳过、风险接受均不等于手动闭环完成；继续无依赖工作，只停止受影响验收。
 
-兼容任务先按被测行为、前置条件、预期结果和缺失能力检索去重；已有任务覆盖同一场景则复用，否则新建。核实分派给 Leon，说明框架缺失原因，关联全部对应 Manual Test 和原业务任务。跨仓可共享同一兼容任务，不逐仓建卡。关闭的历史任务须核查能力是否真正交付；泛化的 L3 建设任务不自动等于覆盖具体场景。外部写入未知先回读，不重复创建。取消每仓 GitHub Issue 及 PR/Issue 双向链接要求，历史 Issue 不自动删除或关闭。
+兼容任务先按被测行为、前置条件、预期结果和缺失能力检索去重；已有任务覆盖同一场景则复用，否则新建。新建时显式指派给项目配置中的负责人，复用时核实实际负责人是否符合配置。说明框架缺失原因，关联全部对应 Manual Test 和原业务任务。跨仓可共享同一兼容任务，不逐仓建卡。关闭的历史任务须核查能力是否真正交付；泛化的 L3 建设任务不自动等于覆盖具体场景。外部写入未知先回读，不重复创建。取消每仓 GitHub Issue 及 PR/Issue 双向链接要求，历史 Issue 不自动删除或关闭。
 
 兼容任务是交给 IT 测试框架维护者的研发工作，不是业务验收过程的摘要。标题应直接说明“IT 测试框架”、受影响能力及拟补齐的行为，例如“【IT 测试框架】补齐 PostgreSQL 视图轮询到目标更新的组件集成测试支持”；仅写“兼容跟进”“自动化覆盖”无法识别工作归属。无需固定前缀或用标题关键词替代内容判断。
 
@@ -323,7 +323,7 @@ Q2 每个适用级别列出逐用例计划。框架不支持的每个 case 通�
 
 Manual Test 以内容完整性为要求，不强制标题、Markdown 排版或 Jira 字段布局。定义必须说明测试目标、前置条件、操作步骤、输入数据、预期结果和必要清理；没有特殊数据或清理时明确写“无”。Agent 从 Jira 原生字段或正文逐项核对，`definition_refs` 保存各项对应的可回查来源位置（goal、preconditions、steps、input_data、expected_result、cleanup），无需另抄整份用例。检查点核对来源完整性，内容是否足以执行由 Agent 与研发评审，不能用非空字段冒充语义验证。
 
-创建 Manual Test 前读取当前 Jira 操作用户，创建请求显式使用该用户的 accountId 作为 Assignee，创建后回读核验；不得依赖 Jira 默认分派，也不得把手动用例默认交给 Leon。分派不一致或写入结果不明确时，先核对并修复原任务，再继续依赖步骤。复用已有用例时保留其负责人；Leon 负责的是兼容跟进任务。该创建规范由 Agent 使用原生 Jira 工具执行，本地检查点不冒充 Jira 创建接口。
+创建 Manual Test 前读取当前 Jira 操作用户，创建请求显式使用该用户的 accountId 作为 Assignee，创建后回读核验。分派不一致或写入结果不明确时，先核对并修复原任务，再继续依赖步骤。复用已有用例时保留其负责人。该创建规范由 Agent 使用原生 Jira 工具执行，本地检查点不冒充 Jira 创建接口。
 
 每次执行的执行人、时间、环境、代码版本、实际结果和证据保存在执行记录中，通过既有 execute/decide 关联用例与确认，不回写用例定义。用例版本应引用定义版本或定义内容摘要，不使用会随评论、执行或负责人变更而变化的整个 Jira updated 时间；只有定义发生变化才更新用例版本，并重新核验受影响的执行证据。重复执行追加记录，保留历史结果。
 
@@ -338,7 +338,7 @@ Jira 回读沿现有 `verification kind=local` 保存 `it_followups`，每个元
 
 CI `case_coverage` 继续描述自动化覆盖，cases 与本场景/级别计划 id 精确对应。框架支持时，所有用例须 written，提供 case_ref 和真实报告；新增/修改另需 change_ref。测试闭环完成要求实际 PASS 及有效计数。框架不支持时保留 missing/NOT_RUN，所有自动化用例均为 missing/NOT_RUN；手动证据由既有质量 item 引用，不将自动化改成 PASS，也不额外索要一次缺测决定。N/A 使用空 cases，不得冒充 PASS。框架支持但未写仍须补齐。用例已写但因环境或 CI 问题未完成时，保留研发对当前场景、级别的明确执行缺口 decision，允许按既有流程继续提审，但 PR 必须标明“测试闭环未完成”及实际结果、原因和后续处置。原始 FAIL 只有报告明确归因为环境问题（result.failure_kind=environment）才适用该例外；断言失败或归因未知不能当作环境/CI 未完成例外。决定不能替代手动路径的验证，也不将非 PASS 改写为 PASS。非 IT 质量处置与 PR Checks 具体例外仍沿原合同。
 
-例如 L1 自动化通过、L3 手动通过且兼容任务已交 Leon：两行分别保留 L1 covered/PASS 和 L3 missing/NOT_RUN；PR 同时显示 L3 的手动用例、版本、PASS 证据与兼容 Jira 链接。框架兼容任务后续补齐自动化并回归后关闭，原业务合并不自动关闭它。
+例如 L1 自动化通过、L3 手动通过且兼容任务已指派给项目配置中的负责人：两行分别保留 L1 covered/PASS 和 L3 missing/NOT_RUN；PR 同时显示 L3 的手动用例、版本、PASS 证据与兼容 Jira 链接。框架兼容任务后续补齐自动化并回归后关闭，原业务合并不自动关闭它。
 
 PR 创建和每次更新正文都包含可见的 `AgenticOps 版本 XXX`。版本通过 `python3 <agenticops-root>/bootstrap/product_version.py --product-root <绑定的安装根>` 读取，不使用业务版本、接管时旧版本或人工猜值。安装版本无法核实时保留待同步，不填占位版本冒充完成。
 

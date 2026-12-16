@@ -169,7 +169,7 @@ def closure_problems(model, ctx, rules, *, planning=False, current_tests=None):
             errors.append(label + '缺少兼容 Jira 任务身份、来源及时间回读')
             task = task if isinstance(task, dict) else {}
         if task.get('assignee_account_id') != policy['assignee_account_id']:
-            errors.append(label + '兼容任务未分派给项目指定负责人 Leon')
+            errors.append(f"{label}兼容任务未分派给项目指定负责人（Jira accountId：{policy['assignee_account_id']}）")
         for field in ('reason', 'dedup_ref'):
             if not isinstance(task.get(field), str) or not task[field].strip():
                 errors.append(label + '兼容任务缺少 ' + field)
