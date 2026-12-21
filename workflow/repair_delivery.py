@@ -48,7 +48,50 @@ def impact_receipt(task, payload):
     actual = field_ids(payload.get("issue"), task, "versions")
     if not expected <= actual:
         raise ValueError("Jira versions 未回读本轮已证实的全部版本 ID")
-    return dict(result, affected_version_ids=sorted(expected))
+    result["affected_version_ids"] = sorted(expected)
+    if "customer_version_coverage" in payload:
+        coverage = payload["customer_version_coverage"]
+        if not isinstance(coverage, dict):
+            raise ValueError("客户在用版本覆盖记录必须是对象")
+        inventory = engineering_baseline.text(coverage.get("inventory_url"), "飞书版本清单")
+        revision = engineering_baseline.text(coverage.get("inventory_revision"), "飞书版本清单修订")
+        complete = coverage.get("inventory_complete")
+        versions = coverage.get("in_use_versions")
+        assessments = coverage.get("assessments")
+        if type(complete) is not bool or not isinstance(versions, list) or not isinstance(assessments, dict):
+            raise ValueError("需要清单读取完整性、在用版本列表和按版本索引的结论")
+        versions = [engineering_baseline.text(value, "在用版本") for value in versions]
+        if len(set(versions)) != len(versions) or not set(assessments) <= set(versions):
+            raise ValueError("清单版本不得重复，分析结论应对应清单版本")
+        verified = {}
+        for version, row in assessments.items():
+            if not isinstance(row, dict) or row.get("status") not in ("affected", "unaffected", "unresolved"):
+                raise ValueError("客户版本需要受影响、不受影响或待核实结论：" + version)
+            verified[version] = {
+                "status": row["status"],
+                "source_ref": engineering_baseline.text(row.get("source_ref"), "版本依据或待补证据"),
+            }
+            if row["status"] == "affected":
+                field = row.get("jira_version_id")
+                if not ids([field]) <= expected:
+                    raise ValueError("客户受影响版本未纳入 Jira 影响版本回读：" + version)
+                verified[version]["jira_version_id"] = field
+            elif row["status"] == "unresolved" and row.get("jira_id_pending") is True:
+                verified[version]["jira_id_pending"] = True
+        result["customer_version_coverage"] = {"inventory_url": inventory, "inventory_revision": revision,
+                                               "inventory_complete": complete, "in_use_versions": versions,
+                                               "assessments": verified}
+        if "version_contexts" in coverage:
+            contexts = coverage["version_contexts"]
+            if not isinstance(contexts, dict) or set(contexts) != set(versions):
+                raise ValueError("在用版本与清单环境摘要不一致")
+            normalized = result["customer_version_coverage"]
+            normalized["version_contexts"] = {version: engineering_baseline.text(digest, "版本环境摘要")
+                                              for version, digest in contexts.items()}
+            normalized["task_basis"] = engineering_baseline.text(coverage.get("task_basis"), "修复方案摘要")
+            basis_ref = coverage.get("basis_ref")
+            normalized["basis_ref"] = engineering_baseline.text(basis_ref, "根因证据来源") if basis_ref is not None else None
+    return result
 
 
 def impact_problems(base, task, issue=None):
@@ -65,6 +108,28 @@ def impact_problems(base, task, issue=None):
         except ValueError as error:
             return [str(error)]
     return []
+
+
+def customer_version_problems(base, task, inventory_url, observation=None):
+    from workflow import external_sync
+    coverage = external_sync.load(base, task).get("repair_impact", {}).get("customer_version_coverage") or {}
+    if coverage.get("inventory_url") != inventory_url:
+        return ["读取项目飞书客户版本清单，提交客户在用版本分析与 Jira 回读"]
+    problems = []
+    if observation is None and coverage.get("version_contexts") is not None:
+        problems.append("使用 TapData 影响版本入口回读当前飞书清单，再执行 PR Ready 核对")
+    elif observation is not None and (observation.get("inventory_url") != inventory_url
+            or observation.get("inventory_revision") != coverage["inventory_revision"]
+            or observation.get("inventory_complete") is not True):
+        problems.append("飞书客户版本清单已变化或未完整读取，重新运行影响版本计划")
+    if not coverage.get("inventory_complete"):
+        problems.append("飞书客户版本清单覆盖待补齐")
+    assessments = coverage["assessments"]
+    missing = [version for version in coverage["in_use_versions"]
+               if assessments.get(version, {}).get("status") not in ("affected", "unaffected")]
+    if missing:
+        problems.append("客户在用版本待核实：" + "、".join(sorted(missing)))
+    return problems
 
 
 def merge_proof(base, task):
@@ -102,8 +167,14 @@ def line_receipt(base, task, payload):
         engineering_baseline.ref_name(next_branch)
         if next_branch == result["branch"]:
             raise ValueError("同一修复线继续原 run，不换线")
-    return dict(result, run_id=task["run_id"], next_branch=next_branch,
-                fix_version_ids=sorted(fixes), proof_digest=engineering_baseline.digest(proof))
+    result.update(run_id=task["run_id"], next_branch=next_branch,
+                  fix_version_ids=sorted(fixes), proof_digest=engineering_baseline.digest(proof))
+    if next_branch:
+        from workflow import external_sync
+        coverage = external_sync.load(base, task).get("repair_impact", {}).get("customer_version_coverage")
+        if coverage and coverage.get("version_contexts"):
+            result["customer_version_coverage"] = coverage
+    return result
 
 
 def close_problems(base, task, proof, issue=None):

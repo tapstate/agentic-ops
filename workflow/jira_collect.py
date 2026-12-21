@@ -356,10 +356,28 @@ def prepare_fields(base, task, checkpoint, document):
             raise ValueError("原确认未读取完整字段；先合并人工内容并重新确认")
         if decision.get("before") != packet["fields"][field]["current_jira_value"]:
             raise ValueError("确认后远端字段已变化，先合并人工修改并重新确认")
+    return record_field_write(base, task, checkpoint, key, proposals,
+        {k: packet["fields"][k]["current_jira_value"] for k in proposals},
+        {k: packet["fields"][k]["digest"] for k in proposals}, document["snapshot"]["source_ref"])
+
+
+def record_field_write(base, task, checkpoint, key, proposals, before, digests, source_ref):
+    """持任务锁记录调用方已核验的字段写入，与原生字段回读共享同一账本。"""
+    from workflow import jira_backfill, jira_status
+    jira_backfill.require_no_pending(base)
+    state = jira_status.load_state(base, task)
+    writes = state.setdefault("field_writes", {})
+    if not isinstance(key, str) or not key.strip():
+        raise ValueError("字段写入必须有稳定 operation_id")
+    if key in writes:
+        if writes[key]["fields"] != proposals:
+            raise ValueError("原 operation_id 已绑定其它正文，先核对原操作")
+        return dict(writes[key], repeated=True, native_request=None)
+    if jira_status.pending_field_writes(base, task):
+        raise ValueError("已有字段写入结果未知，先回读原操作")
     record = {"status": "intent", "operation_id": key, "checkpoint": checkpoint,
-              "fields": copy.deepcopy(proposals), "before": {k: packet["fields"][k]["current_jira_value"] for k in proposals},
-              "digests": {k: packet["fields"][k]["digest"] for k in proposals},
-              "source_ref": document["snapshot"]["source_ref"]}
+              "fields": copy.deepcopy(proposals), "before": before, "digests": digests,
+              "source_ref": source_ref}
     require_safe(project_rules.load_admission(station=base), record, "字段发送意图")
     writes[key] = record
     jira_status.save_state(base, task, state)
@@ -506,9 +524,14 @@ def readback_fields(base, task, document):
             raise ValueError("未写入必须有原操作明确拒绝依据及未变化的写前值，不能由未查到推断")
         record.update(status="not_written", readback_ref=snapshot["source_ref"])
     else:
-        packet = collect(base, task, record["checkpoint"], snapshot, record["fields"])
+        if set(record["fields"]) == {"versions"}:
+            # Jira 系统影响版本的值合同固定，回读无需重新读取编辑表单。
+            schemas = {"versions": {"type": "array", "items": "version"}}
+        else:
+            packet = collect(base, task, record["checkpoint"], snapshot, record["fields"])
+            schemas = {key: packet["fields"][key]["schema"] for key in record["fields"]}
         if any(not field_value(fields, key)[0] or not field_matches(value, field_value(fields, key)[1],
-                   packet["fields"][key]["schema"], key, snapshot.get("body_representation"))
+                   schemas[key], key, snapshot.get("body_representation"))
                for key, value in record["fields"].items()):
             raise ValueError("字段回读不完整或正文不匹配；保留原意图，禁止盲目重发")
         record.update(status="verified", readback_ref=snapshot["source_ref"])

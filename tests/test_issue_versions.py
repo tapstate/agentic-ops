@@ -16,6 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from workflow import external_sync, git_refs, issue_versions, repair_delivery, task, task_store
+from projects.tapdata.scripts import affected_versions
 from station_fixture import save_task as save_station_task
 
 
@@ -44,6 +45,120 @@ class IssueVersionsTests(unittest.TestCase):
     def resolve(self, payload=None):
         with mock.patch.object(issue_versions, "remote_refs", return_value=self.refs):
             return issue_versions.resolve(self.base, self.task, payload or self.payload)
+
+    def test_customer_impact_runs_first_unchanged_and_new_version_on_same_defect(self):
+        from workflow import quality
+
+        self.task["facts"][issue_versions.FACT] = self.resolve()
+        self.task["facts"]["fix_plan"] = "fixture:confirmed-root-cause"
+        self.task["stage"] = "implementation"
+        save_station_task(self.base, self.task)
+        current = task_store.read_task(self.base, self.task["issue_key"])
+        url = quality.config(self.base, current)["pr_ready"]["customer_version_inventory"]
+        snapshot = {"source_ref": "fixture:jira/TAP-123", "issue": {"key": "TAP-123", "fields": {
+            "status": {"name": "In Progress"}, "versions": [{"id": "1", "name": "v4.21.0"}]}}}
+        args = SimpleNamespace(inventory_input=self.base / "inventory.json", plan=None, plan_digest=None, command="plan")
+
+        def observe(revision, extra=""):
+            rows = ("客户名称,环境,使用状态,Jira 对照版本,登记月份\n"
+                    '"Example, Inc",生产,在用,v4.21.0,2026-12\n'
+                    "示例,QA,在用,v4.21.0,2026-12\n"
+                    "示例,生产,在用,v4.24.0,2026-12\n"
+                    "示例,QA,计划升级,v4.25.0,2026-12\n" + extra)
+            end = 5 + bool(extra)
+            args.inventory_input.write_text(json.dumps({"ok": True, "data": {
+                "revision": revision, "actual_range": "A1:E%d" % end, "current_region": "A1:E%d" % end,
+                "has_more": False, "annotated_csv": rows}}))
+
+        def invoke(command, document):
+            args.command = command
+            task_now = task_store.read_task(self.base, "TAP-123")
+            result, _ = affected_versions.run(args, self.base, task_now, url, document)
+            if command == "plan":
+                args.plan_digest = result["plan_digest"]
+            return result
+
+        observe(159)
+        first = invoke("plan", {"snapshot": snapshot})
+        self.assertEqual(first["needs_analysis"], ["v4.21.0", "v4.24.0"])
+        self.assertEqual(first["versions"], 2)
+        known = {"basis_ref": "fixture:root", "assessments": {
+            "v4.21.0": {"status": "affected", "source_ref": "fixture:repro"},
+            "v4.24.0": {"status": "unaffected", "source_ref": "fixture:fixed-in-release"},
+        }}
+        resolved = invoke("plan", dict(known, snapshot=snapshot))
+        self.assertEqual(resolved["needs_analysis"], [])
+        self.assertEqual(resolved["needs_jira_version_ids"], [])
+        self.assertEqual(invoke("prepare", {"snapshot": snapshot})["status"], "unchanged")
+        invoke("readback", {"snapshot": snapshot, "summary_ref": "fixture:jira/comment-1"})
+
+        unchanged = invoke("plan", {"snapshot": snapshot})
+        self.assertEqual((unchanged["needs_analysis"], unchanged["reused"]), ([], 2))
+        self.assertFalse(unchanged["publish_comment"])
+        self.assertEqual(unchanged["add_versions"], 0)
+
+        observe(160, "新增客户,生产,在用,v4.26.0,2026-12\n")
+        delta = invoke("plan", {"snapshot": snapshot})
+        self.assertEqual((delta["needs_analysis"], delta["reused"]), (["v4.26.0"], 2))
+        self.assertEqual(delta["new_versions"], ["v4.26.0"])
+        new_observation = affected_versions.read_inventory(url, args.inventory_input)
+        self.assertTrue(repair_delivery.customer_version_problems(
+            self.base, current, url, affected_versions.ready_snapshot({}, new_observation)["customer_version_inventory"]))
+        resolution = {"snapshot": snapshot, "jira_versions": [{"id": "26", "name": "v4.26.0"}],
+                      "assessments": {"v4.26.0": {"status": "affected", "source_ref": "fixture:repro-26"}}}
+        final = invoke("plan", resolution)
+        self.assertEqual(final["needs_analysis"], [])
+        with self.assertRaisesRegex(ValueError, "授权缺失"):
+            invoke("prepare", {"snapshot": snapshot})
+        with mock.patch.object(affected_versions, "require_write_plan"):
+            intent = invoke("prepare", {"snapshot": snapshot})
+        self.assertEqual(intent["native_request"]["fields"]["versions"], [{"id": "1"}, {"id": "26"}])
+        self.assertNotIn("native_request", invoke("prepare", {"snapshot": snapshot}))
+        snapshot["issue"]["fields"]["versions"].append({"id": "26", "name": "v4.26.0"})
+        invoke("readback-fields", {"snapshot": snapshot, "operation_id": intent["operation_id"]})
+        receipt = invoke("readback", {"snapshot": snapshot, "summary_ref": "fixture:jira/comment-2"})
+        self.assertEqual(receipt["affected_version_ids"], ["1", "26"])
+        self.assertEqual(repair_delivery.customer_version_problems(
+            self.base, current, url, affected_versions.ready_snapshot({}, new_observation)["customer_version_inventory"]), [])
+        self.assertNotIn("新增客户", Path(final["plan"]).read_text())
+
+    def test_customer_impact_can_match_verified_release_source_without_guessing(self):
+        from workflow import station_source
+
+        repository = "tapdata/tapdata"
+        self.task["repositories"] = [{"repository": repository}]
+        contracts = self.base / "product/contracts"
+        contracts.mkdir(exist_ok=True)
+        shutil.copyfile(ROOT / "contracts/station-layout.json", contracts / "station-layout.json")
+        root = station_source.repository_path(self.base, repository)
+        root.mkdir(parents=True)
+        def git(*args):
+            return station_source.git(root, *args).stdout.strip()
+        git("init", "-q")
+        git("config", "user.name", "fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        (root / "trigger.java").write_text("bad")
+        git("add", "trigger.java")
+        git("commit", "-qm", "reproduction")
+        affected = git("rev-parse", "HEAD")
+        (root / "unrelated.md").write_text("release note")
+        git("add", "unrelated.md")
+        git("commit", "-qm", "build")
+        released = git("rev-parse", "HEAD")
+        (root / "trigger.java").write_text("fixed")
+        git("commit", "-qam", "fix")
+        fixed = git("rev-parse", "HEAD")
+        sources = {"repository": repository, "trigger_paths": ["trigger.java"], "references": [
+            {"revision": affected, "status": "affected", "source_ref": "fixture:repro"},
+            {"revision": fixed, "status": "unaffected", "source_ref": "fixture:fix-verified"},
+        ], "releases": {
+            "v1": {"revision": released, "source_ref": "fixture:build-1"},
+            "v2": {"revision": fixed, "source_ref": "fixture:build-2"},
+            "v3": {"revision": "1" * 40, "source_ref": "fixture:build-3"},
+        }}
+        results = affected_versions.evidence_for_releases(self.base, self.task, sources, ["v1", "v2", "v3"])
+        self.assertEqual({version: row["status"] for version, row in results.items()},
+                         {"v1": "affected", "v2": "unaffected"})
 
     def test_arbitrary_version_names_do_not_require_version_branches(self):
         self.payload["issue"]["fields"]["versions"] = [{"id": "1", "name": "v4.22"}]

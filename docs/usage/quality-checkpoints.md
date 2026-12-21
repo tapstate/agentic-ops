@@ -537,6 +537,8 @@ python3 "$agenticops_root/workflow/jira_status.py" complete --expected-run-id "$
 
 ## PR Ready 核对
 
+TapData 逐线修复的缺陷在 PR Ready 前核对飞书客户在用版本覆盖记录、实时 Jira `fields.versions` 和本轮影响版本回执。缺项或存在未回读的版本操作时，预检返回 `affected_versions_todo`。按[项目回写步骤](../../projects/tapdata/runbooks/build-test-and-local-run.md#jira-回写与换线)补齐后，以新快照复查。
+
 PR Ready 的定义以[术语表](../glossary.md)为准：所有目标 PR 已原生推进到 GitHub Ready for review，并回读确认。`pr_ready.py` 不执行外部写入，`preflight_ready=true` 仅表示提审前置条件满足；`ready=true` 还要求每个 PR 的身份、当前完整 Head、OPEN 和 isDraft=false 均已回读确认。`submission_status` 返回 blocked/pending/confirmed，`remaining` 只列未完成项。未发起或未回读时不能报告“已发起审查”或“等待审查”。GitHub Ready 不保证已存在审查人，回读后按已授权安排核对并补齐，不提前要求所有仓人工指定。
 
 原生工具使用现有任务授权执行 ready，结果未知先回读同一 PR；确认已退出 Draft 的仓库不重复写入，其余仓逐个处理。回读证据使用 `task.py interaction-path --name pr-ready-input.json` 在当前 run 分配的文件，根字段为 schema_version=1、issue_key、run_id、checks_exceptions、pull_requests。`pull_requests` 每项提供 repository、number、url、headRefOid、state、isDraft、source_ref、observed_at（带时区）。工具只验证提供的证据，不认证来源或保证之后外部状态不变；Agent 在执行前及最终报告前取得实时原生回读。保留历史原始回读，在该输入文件更新当前观察；不新增状态账本。退出码 0 表示已回读 Ready，3 表示未完成（看 preflight_ready 区分阻塞与待执行），4 表示输入错误。

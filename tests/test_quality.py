@@ -1358,10 +1358,73 @@ class QualityTests(unittest.TestCase):
         self.automatic_checkpoint()
         self.decide(evidence_id="run-2")
         self.checkpoint("q4-acceptance")
+        blocked = pr_ready.check(self.base, "TAP-123", jira_input)
+        self.assertFalse(blocked["preflight_ready"])
+        self.assertIn("飞书客户版本清单", blocked["affected_versions_todo"]["problems"][0])
+        current = task.load(self.base, "TAP-123")
+        coverage = {
+            "inventory_url": quality.config(self.base, current)["pr_ready"]["customer_version_inventory"],
+            "inventory_revision": "159",
+            "inventory_complete": False,
+            "in_use_versions": ["fixture-version", "other-version"],
+            "assessments": {"fixture-version": {"status": "affected", "source_ref": "fixture:reproduction",
+                                                "jira_version_id": "91"}},
+        }
+        payload = {"issue": jira_issue, "source_ref": "fixture:jira/issue", "summary_ref": "fixture:jira/comment/91",
+                   "affected_version_ids": ["91"], "customer_version_coverage": coverage}
+        external_sync.save_receipt(self.base, current, "repair_impact", repair_delivery.impact_receipt(current, payload))
+        blocked = pr_ready.check(self.base, "TAP-123", jira_input)
+        self.assertFalse(blocked["preflight_ready"])
+        self.assertIn("飞书客户版本清单覆盖待补齐", blocked["affected_versions_todo"]["problems"])
+        self.assertIn("客户在用版本待核实：other-version", blocked["affected_versions_todo"]["problems"])
+        coverage["assessments"]["other-version"] = {"status": "affected", "source_ref": "fixture:release",
+                                                    "jira_version_id": "92"}
+        with self.assertRaisesRegex(ValueError, "客户受影响版本未纳入 Jira"):
+            repair_delivery.impact_receipt(current, payload)
+        coverage["inventory_complete"] = True
+        coverage["assessments"]["other-version"] = {"status": "unaffected", "source_ref": "fixture:release"}
+        external_sync.save_receipt(self.base, current, "repair_impact", repair_delivery.impact_receipt(current, payload))
         ready = pr_ready.check(self.base, "TAP-123", jira_input)
         self.assertTrue(ready["preflight_ready"], ready)
         self.assertTrue(ready["jira_status_todos"])
+        self.assertIsNone(ready["affected_versions_todo"])
         before = task_store.task_path(self.base, "TAP-123").read_bytes()
+
+        # 续接时 Jira 字段可能已变化，即使本地回执仍有效也要提示补齐。
+        snapshot = json.loads(jira_input.read_text())
+        from projects.tapdata.scripts import affected_versions
+        settings = SimpleNamespace(command="ready", inventory_input=None)
+        observation = {"inventory_url": coverage["inventory_url"], "inventory_revision": "160",
+                       "inventory_complete": True}
+        with mock.patch.object(affected_versions, "read_inventory", return_value=observation):
+            stale, _ = affected_versions.run(settings, self.base, current, coverage["inventory_url"], snapshot)
+        self.assertFalse(stale["preflight_ready"])
+        self.assertIn("飞书客户版本清单已变化或未完整读取，重新运行影响版本计划",
+                      stale["affected_versions_todo"]["problems"])
+        observation["inventory_revision"] = coverage["inventory_revision"]
+        with mock.patch.object(affected_versions, "read_inventory", return_value=observation):
+            fresh, _ = affected_versions.run(settings, self.base, current, coverage["inventory_url"], snapshot)
+        self.assertTrue(fresh["preflight_ready"])
+
+        changed = copy.deepcopy(snapshot)
+        changed["issue"]["fields"]["versions"] = [{"id": "92", "name": "another-version"}]
+        blocked = pr_ready.check_snapshot(self.base, "TAP-123", changed)
+        self.assertFalse(blocked["preflight_ready"])
+        self.assertEqual(blocked["affected_versions_todo"]["command"]["action"], "plan")
+        self.assertIn("Jira versions 已变化，重新核对本轮影响版本",
+                      blocked["checks"]["task_checks"]["problems"])
+
+        outstanding = {"run_id": "run-previous", "operation_id": "impact-pending",
+                       "source_ref": "fixture:jira/pending-version-write",
+                       "fields": {"versions": [{"id": "91"}]}}
+        with mock.patch.object(external_sync.jira_status, "pending_field_writes", return_value=[outstanding]):
+            blocked = pr_ready.check_snapshot(self.base, "TAP-123", snapshot)
+        self.assertFalse(blocked["preflight_ready"])
+        recovery = blocked["affected_versions_todo"]
+        self.assertEqual(recovery["next_action"], "maintenance_handoff")
+        self.assertEqual(recovery["operations"], [{"run_id": "run-previous", "operation_id": "impact-pending"}])
+        self.assertNotIn("command", recovery)
+
         self.assertTrue(pr_ready.check(self.base, "TAP-123", jira_input)["preflight_ready"])
         self.assertEqual(task_store.task_path(self.base, "TAP-123").read_bytes(), before)
         # 另一提交的绿色 CI 不能替代当前任务 Head 的验证。

@@ -228,11 +228,23 @@ def check_snapshot(base, issue_key, snapshot):
     source_ref = snapshot["source_ref"]
     linked_problems, linked_tests, ignored_tests = jira_tests.acceptance_tests(base, task, snapshot, rules)
     linked_problems.extend(linked_test_confirmation_problems(base, task, rules, linked_tests))
+    impact_problems = repair_delivery.impact_problems(base, task, snapshot.get("issue", {}))
+    impact_todo = None
+    if task.get("stage") == "ci_validation" and repair_delivery.enabled(task):
+        inventory_url = rules["pr_ready"].get("customer_version_inventory")
+        if inventory_url:
+            impact_problems.extend(repair_delivery.customer_version_problems(
+                base, task, inventory_url, snapshot.get("customer_version_inventory")))
+        action = external_sync.impact_action(base, task)
+        if action.get("status") == "unknown":
+            impact_problems.append(action["reason"])
+        if impact_problems:
+            impact_todo = {"kind": "affected_versions", "issue_key": issue_key, "run_id": task["run_id"],
+                           "problems": impact_problems, **action}
     groups = {
         "linked_test_tasks": linked_problems,
         "pr_checks": ci_problems(base, delivery_task, packet),
-        "task_checks": quality_problems(base, task, rules, snapshot)
-        + repair_delivery.impact_problems(base, task, snapshot.get("issue", {})),
+        "task_checks": quality_problems(base, task, rules, snapshot) + impact_problems,
         "verification": verification.problems(model, context, rules["pr_ready"].get("required_verification", []), rules),
     }
     summaries = {}
@@ -286,6 +298,7 @@ def check_snapshot(base, issue_key, snapshot):
                                 "guidance": test["guidance"]} for test in ignored_tests],
             "checks": {key: {"passed": not value, "problems": value} for key, value in groups.items()},
             "jira_status_todos": status_todos,
+            "affected_versions_todo": impact_todo,
             "warnings": external_sync.warnings(base, task),
             "next": ("当前候选已回读为 GitHub Ready for review 或已合并；按项目配置同步 Jira，再处理剩余审查和交付。" if ready else
                      "预检通过，按有效授权原生推进剩余 PR 并回读；未知写入先回读，不重建或盲目重发。" if preflight_ready else
