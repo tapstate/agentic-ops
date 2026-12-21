@@ -70,17 +70,32 @@ python3 <agenticops-root>/workflow/task.py runtime-path \
 
 ### 开 PR 前的版本影响分析
 
-基于报障构建、当前修复线和根因，用 Git、实际发布记录和复现证据界定受影响版本。能从引入点、回补与修复证据可靠界定范围时，记录证实的整个区间；影响可能更广且无法可靠缩小时才扩查。后续线的独立复现、实现与验收在各自轮次处理。
+每个 TapData 缺陷在方案分析时读[飞书客户版本清单](https://tapdata.feishu.cn/wiki/XwbgwKDHAifEObkOxYYcD5LqnWe?sheet=9xipCN)，取得环境、使用状态、Jira 对照版本和登记月份。将「在用」的不同版本列为必查范围，同一版本可复用发布证据，有定制包、补丁或环境差异时分别核对。生产优先，QA 和开发环境的在用版本也纳入。仅计划升级的记录留作后续线索。在用记录缺版本、读取被截断或清单不可用时，说明缺口并继续已有证据支持的工作，PR Ready 前补齐清单范围及版本结论。
+
+以 Jira 初始 `versions` 和报障版本为线索，定位实际构建、根因及触发条件。对清单中的每个在用版本，核对引入、修复和回补是否进入该版实际源码或制品，给出「受影响」「不受影响」或「待核实」及依据。同一证据能覆盖多个版本时可合并取证。涉及连接器或独立模块时，核对制品与 TapData 产品发行的对应关系；表内 Jira 对照版本只用于定位，现场补丁号仍由安装包、镜像或构建记录证明。独立复现、实现和验收仍按相应修复线处理。
 
 - TapData `v4.0.0` 升级架构。3.x 与 4.x 各自判断和修复，不跨代回补。相同症状须分别核对实际触发路径。
 - TapData `v4.20.0` 的 TM 与 Engine 升到 Spring Boot 4.0.6。仅在根因确认由该升级触发时，排除更早的回补目标；相似症状本身不足以排除影响。[升级 PR](https://github.com/tapdata/tapdata/pull/3285)
-- [飞书规范版本清单](https://tapdata.feishu.cn/wiki/XwbgwKDHAifEObkOxYYcD5LqnWe?sheet=9xipCN) 用于排查优先级。读取环境、使用状态、登记月份和 Jira 对照版本，优先核对仍在生产使用且可能命中根因的版本，计划部署或升级单独看待。对照版本并不证明现场补丁号；影响及版本 ID 依赖安装、镜像、构建、源码或发布证据。清单缺失或不可读时，继续 Git、发布和复现分析，评论披露覆盖。
 
 ### Jira 回写与换线
 
+缺陷的影响版本步骤使用 `affected_versions`。全新接管保存 Jira 系统字段 `versions`（「影响版本」）的初始值，方案阶段核对证据，获得有效授权后处理。原 run 续接时先查原操作、已有分析与当前字段，直接复用仍有效的结果。跨工位或换线的新 run 从 Jira 评论和字段恢复可验证的事实，为本轮回读，已有正文可复用。接手已 Ready 的 PR 时按实际状态核对并补齐缺项。已有 PR 和 Jira 状态可作为进度线索，版本结论仍以实际证据为准。字段无法读取或无编辑权限时保留待办，只暂停依赖步骤。
+
+标准入口是工位绑定的 `projects/tapdata/scripts/affected_versions.py`。各子命令使用 `--dir <工位> --issue-key <任务> --expected-run-id <run>`，详细参数见 `--help`。
+
+| 节点 | 调用与产出 |
+| --- | --- |
+| 方案、实施前更新、续接 | `plan` 读取项目清单、比较上次回执，返回 `needs_analysis`、待查 Jira ID、清单缺口和当前交互材料的 `plan_digest`。默认通过原生飞书 CLI，已通过官方入口取得的完整同表快照可传 `--inventory-input`。未变化的版本和根因依据沿用上一回执。换线接续点带有既有覆盖时，明确绑定同一 `basis_ref` 后复用。 |
+| 实施、Draft PR 前复查 | 按授权运行 `prepare --plan-digest <摘要> --input <JSON>`，输入实时 Jira `snapshot`。Agent 用返回的原生字段请求和分析评论完成 Jira 写入。字段已齐全直接回读。字段写入或评论结果未知时先查原操作，禁止盲发。字段操作通过 `readback-fields --input <JSON>` 使用原 `operation_id` 和实际快照（原生已明确未写时沿用标准回读合同）。然后运行 `readback --plan-digest <摘要> --input <JSON>`，输入实际 `snapshot` 和真实的 `summary_ref`。 |
+| PR Ready | 用 `ready --input <Jira 快照>` 运行原有提审预检。它刷新飞书清单，将清单修订送入原有质量检查。清单缺失、结论待核实或已证实版本未回读时，按 `affected_versions_todo` 回到计划及回写。续接 Jira 提审转换时使用同一轮经核对的 `customer_version_inventory` 和新的 Jira 字段回读。 |
+
+`plan --input <JSON>` 接受 `snapshot`（当前 Jira issue、状态、完整 `versions` 和读取来源）、`basis_ref`（已核实的根因证据）、`assessments`（只需补充有变化或尚缺结论的版本，包含 `status` 和 `source_ref`）以及项目原生 `jira_versions`（`id`、`name`）。已确认相同触发条件和对应制品的批量源码证据可用 `release_evidence` 提供 `repository`、`trigger_paths`、已证实的 `references`（`revision`、`status`、`source_ref`）和按版本索引的 `releases`（发行源码完整 `revision`、映射 `source_ref`）。脚本比较触发路径在已证实和实际发布提交上的内容。对象缺失、源码不同或匹配结论冲突的版本留在待判断项。Jira ID 缺失单独提示补查数据。
+
+脚本沿用 Jira 字段写入意图和影响版本回执。回执保存项目清单链接、修订、在用版本摘要与证据引用，原始客户行不落盘。已有原生回读可由 `external_sync.py impact-readback` 按同一合同导入，不需要新增任务状态。
+
 一个 run 处理一条修复线。同线各仓分别保留候选和 PR，合并授权及验证仍按现有规则。首条实际实施线写 Issue Analysis 和 Fix Details。每轮影响分析、合并、下一条线或升级决定使用原 Jira 评论，其他轮次保留首轮字段正文。
 
-1. 缺陷进入实施后，若 Q2 有效方案授权覆盖 Jira 回写且已证实影响版本，主动处理 `affected_versions` 待办。用原生 Jira 工具读取当前 `versions`，按已证实的版本 ID 补齐并回读，保留已有有效项。评论只在有新增事实时总结证据、边界与待核实范围，已有对应摘要则复用。将 `issue`（含 `key`、`fields.versions`）、`source_ref`、`summary_ref` 和 `affected_version_ids` 交给 `workflow/external_sync.py impact-readback --issue-key <key> --expected-run-id <run> --dir <station> --input <json>`。开 Draft PR 前复核最新影响范围和版本回读，发现新的已证实版本则补齐，确无已证实 Jira 版本时提供空列表及 `no_affected_version_reason`。字段写入结果不明确时先回读原操作。回读缺失暂停开 PR，本地分析和验证可继续。PR Ready 快照也提供实时 `fields.versions`。
+1. 缺陷进入实施后，若 Q2 有效方案授权覆盖 Jira 回写且已有证据，主动执行上面的实施步骤。保留已有有效版本，按已证实的 ID 补齐。开 Draft PR 前复核本轮影响范围和版本回读。回读缺失暂停开 PR，本地分析和验证可继续。
 2. 合并后回读本轮全部必要 PR 和本轮验收结果。版本分支按已核验的交付版本追加 Jira `fixVersions`，再回读；develop 计划目标留在评论。评论汇总各仓 PR、合并 SHA、证据、版本待发布及剩余线。将 `issue`（含 `fields.versions` 及实际修复版本的 `fields.fixVersions`）、`source_ref`、`summary_ref`、`fix_version_ids`（develop 用空列表）和 `next_branch`（没有剩余修复线才用 null）交给同一入口的 `line-readback`。在途写入先查原操作。线上表单或 Validator 若提前要求 fixVersions，保留状态转换待办，由 Jira 管理方按合并后写入的口径核实处理。
 3. 有下一条线时，复用 [Jira 接续点与任务清理](../../../docs/usage/task-archive-and-resume.md#持久接续点操作)。归档正文回读并清理原 run 后，按下一目标分支接管同一 Jira。在 `takeover --jira-input` 的 Jira 快照中附 `repair_handoff`，包含从同一条评论取得的 `packet` 和归档 `readback`，并按原接管合同核验前一 run 的四项标记与交接。接管在 Jira 已到 Tests Passed 或 Pull Request Submitted 时校验该接续点后继续，再用 `handoff-restore` 接回同一份成果。已合并 PR 的源分支已删除时，核验 GitHub PR Head、合并提交及必要证据仍可取回。下一轮固定新基线和授权，沿用已证实根因和用例，逐线重新验收。整单 Merged 在必修线均验收合并、版本回读与无法回补的处置均齐备后执行，无需等待发布。
 

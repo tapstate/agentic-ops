@@ -199,6 +199,7 @@
     "checkpoint": "q4-acceptance"
   },
   "pr_ready": {
+    "customer_version_inventory": "https://tapdata.feishu.cn/wiki/XwbgwKDHAifEObkOxYYcD5LqnWe?sheet=9xipCN",
     "required_checkpoints": [
       "q1-intake",
       "q2-plan",

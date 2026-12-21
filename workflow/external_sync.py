@@ -320,6 +320,21 @@ def takeover_progress(base, task, publications, *, summary_required=True):
     return progress
 
 
+def impact_action(base, task):
+    outstanding = [{key: row[key] for key in ("run_id", "operation_id")}
+                   for row in jira_status.pending_field_writes(base, task) if "versions" in row["fields"]]
+    if outstanding:
+        return {"status": "unknown", "next_action": "maintenance_handoff", "operations": outstanding,
+                "reason": "影响版本存在尚未回读的字段写入，先核对原 run 和原操作。"}
+    command = ({"script": "projects/tapdata/scripts/affected_versions.py", "action": "plan"}
+               if (quality.config(base, task) or {}).get("pr_ready", {}).get("customer_version_inventory")
+               else {"script": "workflow/external_sync.py", "action": "impact-readback"})
+    return {"command": command,
+            "guidance": "先核对影响分析与 Jira versions。按有效授权保留已有有效版本，"
+                        "补齐已证实的版本 ID，回读字段及分析评论；字段已齐全时直接回读。"
+                        "确无已证实版本时记录原因；写入结果未知先回读原操作。"}
+
+
 def actions(base, task, report=None):
     """从既有事实派生工作清单；查询不写草稿、意图或第二份队列。"""
     from workflow import sync_recovery, jira_ownership, station_takeover
@@ -422,15 +437,7 @@ def actions(base, task, report=None):
             continue
         add(kind, kind, warning["status"], reason=warning["reason"])
         if kind == "affected_versions" and repair_delivery.enabled(task):
-            outstanding = [{key: row[key] for key in ("run_id", "operation_id")}
-                           for row in jira_status.pending_field_writes(base, task) if "versions" in row["fields"]]
-            if outstanding:
-                result[-1].update(status="unknown", next_action="maintenance_handoff", operations=outstanding,
-                    reason="影响版本存在尚未回读的字段写入，先核对原 run 和原操作。")
-            else:
-                result[-1].update(command={"script": "workflow/external_sync.py", "action": "impact-readback"},
-                    guidance="按有效 Jira 写入授权读取当前字段，保留已有有效版本，追加已证实的版本 ID 并回读；"
-                             "有新增事实再写评论，无已证实版本时记录原因。写入结果未知先回读原操作。")
+            result[-1].update(impact_action(base, task))
         elif kind in ('jira_worklog', 'jira_worklog_timing'):
             result[-1].update(next_action=('readback' if recovery else 'maintenance_handoff')
                              if warning['status'] == 'unknown' else 'inspect_worklog',
