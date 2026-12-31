@@ -67,7 +67,7 @@ def concurrent_apply(base, run, revision, command, queue):
         queue.put("stale")
 
 
-from station_fixture import task_state_snapshot
+from station_fixture import task_state_snapshot, source_product
 
 class QualityTests(unittest.TestCase):
     def test_cli_summary_preserves_decisions_and_payloads_without_context(self):
@@ -114,6 +114,7 @@ class QualityTests(unittest.TestCase):
         self.base = Path(self.temp.name)
         product = self.base / "product"
         self.product = product
+        source_product(product)
         shutil.copytree(ROOT / "projects" / "tapdata", product / "projects" / "tapdata")
         shutil.copytree(ROOT / "contracts", product / "contracts")
         for name in ("quality.json", "quality-feature.json"):
@@ -1513,11 +1514,21 @@ class QualityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.checkpoint("q4-acceptance")
 
-    def test_q1_state_write_does_not_require_product_root_local(self):
-        self.assertFalse((self.product / ".local").exists())
+    def test_q1_requires_identity_but_writes_only_to_station(self):
+        local = self.product / ".local"
+        config = local / "product.json"
+        before = config.read_bytes()
+        config.unlink()
+        local.rmdir()
+        with self.assertRaisesRegex(ValueError, "产品身份"):
+            self.checkpoint("q1-intake", outcome="not_applicable")
+        self.assertFalse(local.exists())
+        self.assertFalse(quality.state_path(self.base, self.task).exists())
+        source_product(self.product)
         self.checkpoint("q1-intake", outcome="not_applicable")
         self.assertTrue(quality.state_path(self.base, self.task).is_file())
-        self.assertFalse((self.product / ".local").exists())
+        self.assertEqual([config], list(local.iterdir()))
+        self.assertEqual(before, config.read_bytes())
 
     def test_before_fix_reproduction_preserves_fail(self):
         self.plan(before=True); self.select()

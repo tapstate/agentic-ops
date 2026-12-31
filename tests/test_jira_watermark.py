@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from bootstrap import product_version, station_compatibility  # noqa: E402
 from workflow import jira_watermark, project_rules, task_store  # noqa: E402
-from station_fixture import save_task as save_station_task
+from station_fixture import save_task as save_station_task, source_product
 
 
 class JiraWatermarkTests(unittest.TestCase):
@@ -26,6 +26,8 @@ class JiraWatermarkTests(unittest.TestCase):
         self.base = Path(self.temporary.name)
         self.product = self.base / "product"
         shutil.copytree(ROOT / "projects" / "tapdata", self.product / "projects" / "tapdata")
+        source_product(self.product)
+        (self.product / ".agentic-ops-source").write_text("source\n")
         # 旧版单字段记录仍可按原意图回读；新协议另有专项场景。
         profile_path = self.product / "projects/tapdata/profile.json"
         profile = json.loads(profile_path.read_text())
@@ -219,6 +221,14 @@ class FourMarkerTests(unittest.TestCase):
         fields['issuetype'] = {'id': '10011'}
         return {'site': 'https://tapdata.atlassian.net', 'source_ref': 'fixture:jira/read', 'issue': {'id': '123', 'key': 'TAP-123', 'fields': fields},
                 'current_user': {'accountId': 'jira-login', 'displayName': '登录研发', 'active': True, 'source_ref': 'fixture:jira/myself'}}
+
+    def test_missing_product_identity_blocks_marker_intent(self):
+        (self.product / ".local/product.json").unlink()
+        before = task_store.read_task(self.base, "TAP-123")
+        with self.assertRaisesRegex(ValueError, "产品身份"):
+            jira_watermark.prepare(self.base, 'TAP-123', self.snapshot())
+        self.assertFalse(jira_watermark.state_path(self.base, self.task).exists())
+        self.assertEqual(before, task_store.read_task(self.base, "TAP-123"))
 
     def test_four_field_write_readback_and_resume_preserves_original(self):
         record = jira_watermark.prepare(self.base, 'TAP-123', self.snapshot())

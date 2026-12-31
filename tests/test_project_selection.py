@@ -104,6 +104,55 @@ class ProjectSelectionTests(unittest.TestCase):
         return execution.claim(self.left, "接手会话", execution.status(self.left)["control_digest"],
                                "agent:核实原会话停写", "user:交接")
 
+    def test_source_marker_cannot_replace_product_identity_during_writes(self):
+        begin(self.left)
+        other = external.ExternalAcceptanceTests()
+        other.base = self.right
+        packet = other.backfill_packet()
+        (self.product / ".agentic-ops-source").write_text("source\n")
+        path = product_state.state_path(self.product)
+        identity = product_state.load(self.product)
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "产品"):
+            project_selection.require_owner(self.right, external.ISSUE, "90001")
+        with self.assertRaisesRegex(ValueError, "产品"):
+            other.prepare(packet)
+        with self.assertRaisesRegex(ValueError, "产品"):
+            begin(self.right)
+        self.assertFalse(jira_backfill.state_path(self.right).exists())
+        self.assertIsNone(station_operation.read(self.right))
+        self.assertEqual("unclaimed", execution.status(self.right)["status"])
+        product_state.save(self.product, identity)
+        with self.assertRaisesRegex(ValueError, "原工位"):
+            begin(self.right)
+
+    def test_dispatch_exempts_only_an_explicit_source_product(self):
+        path = product_state.state_path(self.product)
+        source = dict(product_state.load(self.product), mode="source")
+        station_registry.registry_path(self.product).unlink()
+        path.unlink()
+
+        def reject():
+            with self.assertRaisesRegex(ValueError, "产品"):
+                project_selection.require_owner(self.right, external.ISSUE, "90001")
+
+        reject()
+        path.mkdir()
+        reject()
+        path.rmdir()
+        original = self.root / "source.json"
+        original.write_text(json.dumps(source))
+        path.symlink_to(original)
+        reject()
+        path.unlink()
+        for invalid in ("{", "null", '{"mode":"source"}', '{"mode":"installed",' + json.dumps(source)[1:]):
+            with self.subTest(invalid=invalid):
+                path.write_text(invalid)
+                reject()
+        product_state.save(self.product, source)
+        with project_selection.dispatch(self.right, external.ISSUE) as stations:
+            self.assertEqual((str(self.right),), stations)
+
     def test_pending_legacy_coordination_and_preflight_work_are_not_idle(self):
         from types import SimpleNamespace
         from workflow import jira_coordination, jira_worklog

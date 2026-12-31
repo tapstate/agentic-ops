@@ -5,6 +5,24 @@ from pathlib import Path
 from workflow import engineering_baseline, task_store
 
 
+def source_product(root):
+    """为临时产品显式设置源码身份，测试不依赖开发机的本地配置。"""
+    from bootstrap import product_state
+    product_state.save(root, {'schema_version': 2, 'mode': 'source',
+        'repository': 'fixture', 'tracking_branch': 'develop', 'current_ref': 'a' * 40,
+        'previous_ref': None, 'source_pool': str(root / 'pool')})
+
+
+def tapdata_source(base):
+    """将项目规则与身份放在同一临时产品下，不借用维护检出的 .local。"""
+    root = Path(base).resolve() / 'product'
+    source = Path(__file__).resolve().parents[1]
+    for directory in ('projects/tapdata', 'contracts', 'policies'):
+        shutil.copytree(source / directory, root / directory, ignore=shutil.ignore_patterns('__pycache__'))
+    source_product(root)
+    return root
+
+
 def product_cli(station, relative):
     """旧场景的最小规则夹具补齐同源 CLI，避免跨产品根混用代码与规则。"""
     source = Path(__file__).resolve().parents[1]
@@ -25,9 +43,7 @@ def product_cli(station, relative):
                             copy_function=missing_only, ignore=shutil.ignore_patterns('__pycache__'))
         from bootstrap import product_state
         if not product_state.state_path(root).exists():
-            product_state.save(root, {'schema_version': 2, 'mode': 'source',
-                'repository': 'fixture', 'tracking_branch': 'develop', 'current_ref': 'a' * 40,
-                'previous_ref': None, 'source_pool': str(root / 'pool')})
+            source_product(root)
     return root / relative
 
 

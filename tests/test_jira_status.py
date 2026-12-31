@@ -14,7 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from workflow import jira_status, jira_tests, pr_ready, task_store, verification  # noqa: E402
-from station_fixture import save_task as save_station_task
+from station_fixture import save_task as save_station_task, source_product
 
 
 from station_fixture import task_state_snapshot
@@ -316,6 +316,7 @@ class JiraStatusTests(unittest.TestCase):
         self.base = Path(self.temporary.name)
         product = self.base / "product"
         shutil.copytree(ROOT / "projects" / "tapdata", product / "projects" / "tapdata")
+        source_product(product)
         (self.base / ".agenticops").mkdir()
         task_store._write_json_atomic(
             self.base / ".agenticops/station.json",

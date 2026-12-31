@@ -20,7 +20,7 @@ GATE_RUNNER = ROOT / "gate" / "runner.py"
 sys.path.insert(0, str(ROOT))
 from gate import engine  # noqa: E402
 from workflow import jira_watermark, quality, task_store  # noqa: E402
-from station_fixture import product_cli, save_task as save_station_task
+from station_fixture import product_cli, save_task as save_station_task, source_product
 
 PASS = 0
 FAIL = 0
@@ -73,6 +73,7 @@ def make_station(branch="feature/TAP-123", origin="git@github.com:acme/widget.gi
         subprocess.run(["git", "remote", "add", "origin", origin], cwd=ws, check=True)
     (ws / ".agenticops").mkdir()
     product_root = ws / ".agenticops" / "test-product-root"
+    source_product(product_root)
     shutil.copytree(ROOT / "projects", product_root / "projects")
     catalog_path = product_root / "projects" / "tapdata" / "repositories.json"
     catalog = json.loads(catalog_path.read_text(encoding="utf-8"))

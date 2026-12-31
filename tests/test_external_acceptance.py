@@ -12,7 +12,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from workflow import acceptance_checklist, execution, jira_backfill, jira_merged, jira_status, jira_watermark, quality, station, station_context, task_store
-from station_fixture import initialize_station, ownership_snapshot, save_task
+from station_fixture import initialize_station, ownership_snapshot, save_task, tapdata_source
 
 ISSUE = 'TAP-90001'
 REPO = 'tapdata/tapdata-web'
@@ -75,7 +75,8 @@ class ExternalAcceptanceTests(unittest.TestCase):
         self.base = Path(tmp.name)
         path = self.base / '.agenticops'
         path.mkdir()
-        (path / 'station.json').write_text(json.dumps({'product_root': str(ROOT), 'project': 'tapdata'}))
+        self.product = tapdata_source(self.base)
+        (path / 'station.json').write_text(json.dumps({'product_root': str(self.product), 'project': 'tapdata'}))
         initialize_station(self.base)
         task_store.initialize_current(self.base)
 
@@ -1147,7 +1148,7 @@ class ExternalAcceptanceTests(unittest.TestCase):
                 return mock.Mock(returncode=0, stdout='' if args[-1] == jira_backfill.ASSISTANCE_CONTRACT else args[-1])
             with mock.patch.object(station_compatibility, 'load_station_registry', return_value=[str(self.base.resolve())]), \
                     mock.patch.object(station_compatibility.subprocess, 'run', side_effect=target_tree):
-                station_compatibility.check_jira_backfill(ROOT, 'old')
+                station_compatibility.check_jira_backfill(self.product, 'old')
         with self.assertRaisesRegex(ValueError, '先核实原补录字段和协助说明'):
             old_version()
         comment = {'id': '1234', 'author': {'accountId': 'fixture-user'},

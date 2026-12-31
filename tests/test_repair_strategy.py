@@ -14,7 +14,7 @@ import sys
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from workflow import repair_strategy, task, task_store
-from station_fixture import save_task as save_station_task
+from station_fixture import save_task as save_station_task, source_product
 
 
 CATALOG = {
@@ -37,6 +37,7 @@ class RepairStrategyTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         base = Path(self.temp.name)
         self.root = base / "product"
+        source_product(self.root)
         self.station = base / "station"
         (self.root / "policies").mkdir(parents=True)
         (self.root / "projects" / "demo").mkdir(parents=True)

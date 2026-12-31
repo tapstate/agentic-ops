@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT))
 from workflow import task_store as store, station_operation as operation
 from workflow import engineering_baseline, quality_contract
 from gate import engine
+from station_fixture import source_product
 
 
 class StationStateTests(unittest.TestCase):
@@ -20,7 +21,7 @@ class StationStateTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.product = self.base / "product"
-        self.product.mkdir()
+        source_product(self.product)
         (self.base / ".agenticops").mkdir()
         store.initialize_current(self.base)
         store._write_json_atomic(self.base / ".agenticops/station.json", {

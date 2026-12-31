@@ -10,6 +10,14 @@ from bootstrap import product_state, product_version, station_compatibility, sta
 from workflow import execution, project_rules, station_context, station_layout, task_store
 
 
+def _product(root):
+    # 安装也可能保留源码标记，登记缺失同样不能证明是源码。
+    path = product_state.state_path(root)
+    if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+        raise ValueError("无法核实产品身份，请检查原产品的 .local/product.json 和工位登记")
+    return product_state.validate(station_context.read_object(path, "产品身份记录"))
+
+
 def _registry(root):
     path = station_registry.registry_path(root)
     if path.parent.is_symlink() or path.is_symlink():
@@ -238,7 +246,7 @@ def select(product_root, project, issue_key=None, *, agent=None, preferred_agent
     """展示同项目可核实现场。整体登记缺失或损坏时不能用空列表代替。"""
     root = Path(product_root).resolve()
     profile = project_rules.load_profile(root, project)
-    product = product_state.load(root)
+    product = _product(root)
     if product["mode"] != "installed":
         raise ValueError("项目选位需要从已安装产品查询")
     if issue_key is not None:
@@ -281,15 +289,7 @@ def dispatch(base, issue_key, issue_id=None):
     execution.require_target(base, issue_key)
     base = Path(base).resolve()
     root, project = project_rules.station_context(base)
-    path = product_state.state_path(root)
-    # 未装配的源码规则根没有共享产品实例。绝不将已安装产品的登记丢失解释成空闲。
-    if path.is_file():
-        source = product_state.load(root)["mode"] == "source"
-    elif (root / "agenticops").exists() and not (root / ".agentic-ops-source").is_file():
-        raise ValueError("缺少原安装产品记录，请核实安装和工位登记")
-    else:
-        source = (root / ".agentic-ops-source").is_file() or not station_registry.registry_path(root).exists()
-    if source:
+    if _product(root)["mode"] == "source":
         yield (str(base),)
         return
     profile = project_rules.load_profile(root, project)

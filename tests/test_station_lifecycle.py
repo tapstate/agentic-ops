@@ -43,7 +43,8 @@ class StationTests(unittest.TestCase):
         epoch = json.loads((self.product / "contracts/station-state-compatibility.json").read_text())["station_state_epoch"]
         self.write(self.ws / ".agenticops/init.json", {"station_state_epoch": epoch, "cleanup": json.loads((self.product / "policies/station-clean.json").read_text())})
         task_store.initialize_current(self.ws)
-        from station_fixture import prepared_ownership_fixture
+        from station_fixture import prepared_ownership_fixture, source_product
+        source_product(self.product)
         self.ownership_barrier = mock.patch('workflow.station_takeover.publication_ready', side_effect=prepared_ownership_fixture)
         self.ownership_barrier.start()
         self.addCleanup(self.ownership_barrier.stop)
