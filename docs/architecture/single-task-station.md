@@ -90,6 +90,8 @@ Docker 资源发现以原生标签和实际回读为依据，不以 runtime 目�
 
 ## 执行接管（当前源码）
 
+项目查询仅展示同一安装原登记的快照。已安装产品在取得目标工位锁后，短时锁住登记目录，复核站点、任务编号和可核实的 Jira ID，检查所有已登记工位的当前任务和未结意图，直到本次意图可见。期间不等待其它工位锁，不访问网络。不能核实登记、身份冲突或同票已有办理方时，先回原现场核实。跨安装仍须依靠 Jira 归属和实际停写交接。
+
 Agent 在接管前、恢复时及每个新工作段，使用同一 Jira 连接读取任务身份、当前用户和项目映射的四项标记。`jira_watermark.py prepare/complete` 复用原生回读，保存绑定站点、任务 ID 和当前会话的核验结果；它不自行联网。接管原操作在 `awaiting_markers`、`awaiting_notice` 或 `awaiting_jira_status` 返回时，只执行所属的外部登记、评论或状态步骤，随后用原请求继续 takeover，不改本地业务阶段。
 
 旧协调状态只保留 `task.py coordination status/retire`。retire 输入包含 source_ref 和 observations；每个未知旧写入需提供 claim_id、site、issue_id、source_ref，以及匹配原正文的 body/comment_id，或经核实的 confirmed_not_applied=true/not_applied_ref。另传 `--decision-ref` 与 `--conflict-check-ref` 记录人工切换及停写依据。它只核验并保留本地旧记录，不发送、更新或结束远端协调评论。

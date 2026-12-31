@@ -47,6 +47,7 @@ run_general_suite() {
   run_product tests/test_installation_update.py
   run_product tests/test_product_access.py
   run_product tests/test_task_update.py
+  run_product tests/test_project_selection.py
   run_product tests/test_checkpoints.py
   run_product tests/test_quality.py
   run_product tests/test_external_acceptance.py

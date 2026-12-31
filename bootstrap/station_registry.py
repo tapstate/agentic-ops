@@ -12,6 +12,8 @@ if __name__ == "__main__" and not globals().get("_AO_PRODUCT_ENTRY"):
 
 
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -25,7 +27,7 @@ from workflow import execution, station_layout, station_operation, task_store  #
 from workflow import project_rules, station_context  # noqa: E402
 from bootstrap import shared_repositories  # noqa: E402
 from bootstrap.product_version import describe  # noqa: E402
-from bootstrap.station_compatibility import require_station_can_adopt
+from bootstrap.station_compatibility import load_station_registry, require_station_can_adopt
 from bootstrap.station_paths import StationDirectory, station_artifact_path  # noqa: E402
 
 
@@ -50,52 +52,57 @@ def load_json(path, label):
         raise ValueError("%s无法读取：%s" % (label, error)) from error
 
 
-def write_json(path, document):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    temporary = path.with_name(".%s.%s.tmp" % (path.name, os.getpid()))
-    temporary.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(temporary, 0o600)
-    os.replace(str(temporary), str(path))
-
-
 def load_registry(product_root):
-    path = registry_path(product_root)
-    if not path.is_file():
-        return []
-    document = load_json(path, "工位提示索引")
-    paths = document.get("stations") if isinstance(document, dict) else None
-    if document.get("schema_version") != SCHEMA_VERSION or not isinstance(paths, list):
-        raise ValueError("工位提示索引结构无效：%s" % path)
-    if not all(isinstance(item, str) and item for item in paths):
-        raise ValueError("工位提示索引包含无效路径：%s" % path)
-    return sorted(set(paths))
+    # 只有首次安装或 setup 可以新建空登记。补登时不得用单条路径覆盖丢失的完整清单。
+    return load_station_registry(product_root, required=True)
 
 
 def initialize_registry(product_root):
     path = registry_path(product_root)
-    if path.exists():
-        load_registry(product_root)
-    else:
-        save_registry(product_root, [])
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    relative = path.relative_to(product_root)
+    with registry_lock(product_root), StationDirectory(product_root) as tree:
+        if tree.exists(relative):
+            load_registry(product_root)
+        else:
+            tree.write_json_atomic(relative, {"schema_version": SCHEMA_VERSION, "stations": []})
 
 
-def save_registry(product_root, stations):
-    write_json(registry_path(product_root), {"schema_version": SCHEMA_VERSION, "stations": sorted(set(stations))})
+@contextmanager
+def registry_lock(product_root):
+    """登记会原子替换。短时锁住稳定父目录，防止工位分派核对与保存意图之间变更登记。"""
+    directory = registry_path(product_root).parent
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if not os.path.samestat(os.fstat(fd), directory.lstat()):
+            raise ValueError("工位登记目录身份变化，请核实原安装")
+        yield
+    finally:
+        os.close(fd)
+
+
+def _set_registration(product_root, station, registered):
+    station = str(Path(station).resolve())
+    relative = registry_path(product_root).relative_to(product_root)
+    with registry_lock(product_root), StationDirectory(product_root) as tree:
+        tree.lstat(relative)  # 写前由同一目录句柄复核读取前观察到的文件身份。
+        stations = set(load_registry(product_root))
+        if (station in stations) == registered:
+            return
+        if registered:
+            stations.add(station)
+        else:
+            stations.remove(station)
+        tree.write_json_atomic(relative, {"schema_version": SCHEMA_VERSION, "stations": sorted(stations)})
 
 
 def register(product_root, station):
-    station = str(Path(station).resolve())
-    stations = load_registry(product_root)
-    if station not in stations:
-        save_registry(product_root, [*stations, station])
+    _set_registration(product_root, station, True)
 
 
 def unregister(product_root, station):
-    station = str(Path(station).resolve())
-    stations = load_registry(product_root)
-    if station in stations:
-        save_registry(product_root, [item for item in stations if item != station])
+    _set_registration(product_root, station, False)
 
 
 def require_lifecycle_owner(product_root):
@@ -300,6 +307,7 @@ def detach(product_root, station, purge=False, allow_product_lifecycle=False):
         station, execution=False, allow_product_lifecycle=allow_product_lifecycle
     )
     with lock:
+        load_registry(product_root)  # 注销前核实登记；不在已删除工位接线后才发现清单不可用。
         with StationDirectory(station) as tree:
             # purge 必须在持有工位状态目录锁后重新预检；命令展示阶段的预检
             # 只用于人工确认，不能作为删除事务的证据。
@@ -351,29 +359,37 @@ class _null_context:
 
 def station_info(station, product_root, registered, version):
     """瞬时只读观察；接管方仍须持锁复核。"""
+    return station_snapshot(station, product_root, registered, version)[0]
+
+
+def station_snapshot(station, product_root, registered, version, *, independent=False):
+    """只在进程内复用同一次核验的任务及操作，命令行仍仅返回摘要。"""
     station = Path(station).resolve()
     with StationDirectory(station) as tree:
         require_tracked(product_root, station, tree)
         binding = tree.read_json(Path(STATE_DIRECTORY) / "station.json", "工位绑定")
+        if tree.is_symlink(Path(STATE_DIRECTORY) / "init.json"):
+            raise ValueError("工位初始化记录不能是链接")
         epoch = require_station_can_adopt(product_root, station)
+        operation = station_operation.read(station)
         state = task_store.read_current(station)
         current = state["current"]
         control = state.get("execution_control")
         execution.validate(control)
-        other_executor = bool(control and control["session_id"] != os.environ.get(execution.SESSION_ENV))
-        operation = station_operation.read(station)
+        other_executor = bool(control and (independent or control["session_id"] != os.environ.get(execution.SESSION_ENV)))
     pending = None
     if operation and operation["status"] != "done":
         pending = {key: operation[key] for key in ("operation_id", "kind", "status", "run_id")}
     task = None if current is None else {"issue_key": current["issue_key"], "run_id": current["run_id"],
                                         "status": current["outcome"], "stage": current["stage"]}
-    return {"station": str(station), "station_id": binding["station_id"],
+    info = {"station": str(station), "station_id": binding["station_id"],
             "product_root": binding["product_root"], "product_version": version,
             "project": binding["project"], "agents": binding["agents"],
             "source_pool": binding["source_pool"], "station_state_epoch": epoch,
             "registered": registered, "task": task, "pending_operation": pending,
             "claimed_by_other_session": other_executor,
             "available_for_takeover": registered and current is None and pending is None and not other_executor}
+    return info, current, operation
 
 
 def disk_usage(path):
@@ -665,7 +681,7 @@ def main():
         elif args.command == "purge":
             command_detach(args, product_root, purge=True)
         return 0
-    except (ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print("[AgenticOps][工位管理][失败] %s（退出码=2）" % error, file=sys.stderr)
         return 2
 

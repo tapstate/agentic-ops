@@ -24,7 +24,7 @@ def _project(base):
 
 
 def takeover(base, request, operation_id, expected_revision):
-    with task_store.task_state_lock(base, ownership=False):
+    with operations.takeover_lock(base, request["issue_key"]):
         issue = task_store.validate_issue_key(request["issue_key"])
         project_profile = project_rules.load_profile(station=base)
         project_rules.validate_project_issue(project_profile, issue)

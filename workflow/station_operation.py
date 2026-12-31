@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
 import json
 import re
 import time
@@ -97,6 +98,19 @@ def _verify_superseded(operation, name, step):
     raise ValueError("旧清理修订记录必须由原版本退出")
 
 
+@contextmanager
+def takeover_lock(base, issue_key):
+    """持工位锁核实目标和原执行者。空闲工位通过预检及跨位分派后才占用。"""
+    from workflow import execution
+    with task_store.task_state_lock(base, execution=False):
+        execution.require_target(base, issue_key, action="enter")
+        session = execution.session_id()
+        if execution.status(base)["status"] == "occupied":
+            execution.enter(base, coordination=False)
+        yield
+        execution.touch(base, session)
+
+
 def begin(base, kind, operation_id, expected_revision, request, run_id=None, before_create=None):
     if kind not in ("takeover", "archive", "clean", "scope_change", "replan"):
         raise ValueError("未知工位操作")
@@ -111,6 +125,12 @@ def begin(base, kind, operation_id, expected_revision, request, run_id=None, bef
                 or previous["expected_revision"] != expected_revision
                 or (run_id is not None and previous["run_id"] != run_id)):
             raise ValueError("相同 operation_id 不能用于不同请求")
+        if kind == "takeover":
+            from workflow import execution, project_selection
+            if previous["status"] != "done":
+                identity = request.get("jira_snapshot", {}).get("issue", {}).get("id")
+                project_selection.require_owner(base, request["issue_key"], identity)
+            execution.enter(base, coordination=False)
         return previous
     if previous and previous["status"] != "done":
         raise ValueError("存在未完成工位操作，只能恢复原操作")
@@ -159,8 +179,19 @@ def begin(base, kind, operation_id, expected_revision, request, run_id=None, bef
             inherited.append({"operation_id": previous["operation_id"], "run_id": previous["run_id"], "result": result})
     if inherited:
         value["retained_results"] = inherited
+    new_session = None
     try:
-        save(base, value)
+        if kind == "takeover":
+            from workflow import execution, project_selection
+            identity = request.get("jira_snapshot", {}).get("issue", {}).get("id")
+            with project_selection.dispatch(base, issue_key, identity):
+                unclaimed = execution.status(base)["status"] == "unclaimed"
+                session = execution.enter(base, coordination=False)
+                if unclaimed:
+                    new_session = session
+                save(base, value)
+        else:
+            save(base, value)
     except Exception:
         if kind == "takeover":
             observed = read(base)
@@ -168,6 +199,8 @@ def begin(base, kind, operation_id, expected_revision, request, run_id=None, bef
                 # 原子写入可能已完成而持久化回执失败；保留编号供原操作恢复。
                 raise
             archive_store.consume_reservation(base, run_id)
+            if new_session is not None:
+                execution.release(base, new_session)
         raise
     residuals = collect_payloads(base) or []
     if residuals:

@@ -2,7 +2,9 @@
 """以工位目录 FD 为锚的生成产物访问。"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import errno
+import fcntl
 import json
 import os
 import stat
@@ -74,6 +76,32 @@ class StationDirectory:
                 pass
         self._fds.clear()
         self._observed.clear()
+
+    @contextmanager
+    def subdirectory(self, relative, create=False):
+        """从已打开的可信根逐级打开目录，避免验证后再从绝对路径跟随链接。"""
+        parts = _relative_parts(relative)
+        fd, _ = self._parent(Path(*parts) / ".entry", create=create)
+        tree = StationDirectory(self.path(relative))
+        tree._fds[()] = os.dup(fd)
+        try:
+            yield tree
+            self._assert_cached_chain(parts)
+        finally:
+            tree.__exit__(None, None, None)
+
+    def lock_directory(self, *, wait=False):
+        """仅在本次打开期间串行同目录接线，退出上下文时释放。"""
+        fcntl.flock(self._fds[()], fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+
+    def create_directory(self, relative):
+        """仅新建，不接管预检后出现的陌生目录。"""
+        parent, name = self._parent(relative, create=True)
+        os.mkdir(name, mode=0o700, dir_fd=parent)
+        self._refresh_entry(relative)
+
+    def names(self):
+        return os.listdir(self._fds[()])
 
     def path(self, relative):
         return self.root.joinpath(*_relative_parts(relative))

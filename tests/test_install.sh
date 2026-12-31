@@ -948,9 +948,6 @@ mkdir "$event_directory_station/.agenticops/events.jsonl"
 test ! -e "$event_directory_station/.agenticops/station.json"
 test -d "$event_directory_station/.agenticops/events.jsonl"
 
-# 新版空闲工位清理与重建、材料保留、并发和路径替换回归。
-python3 "$repo_root/tests/test_station_bootstrap.py" --product-root "$install_root"
-
 missing_station="$test_root/missing-station"
 "$install_root/agenticops" station init --project tapdata --station "$missing_station" --agent codex >/dev/null
 rm -rf "$missing_station"
@@ -960,6 +957,9 @@ if "$install_root/agenticops" station list | grep -F -- "$missing_station" >/dev
   printf '缺失工位 prune 后仍保留在登记清单\n' >&2
   exit 1
 fi
+
+# 新版空闲工位清理与重建、材料保留、并发和路径替换回归。
+python3 "$repo_root/tests/test_station_bootstrap.py" --product-root "$install_root"
 
 fake_bin="$test_root/fake-bin"
 capture="$test_root/codex-capture"

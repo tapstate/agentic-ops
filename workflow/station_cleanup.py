@@ -185,7 +185,7 @@ def execute(base, issue, run_id, revision, operation_id, request, allow_product_
             if task and (task['issue_key'] != issue or task['run_id'] != run_id):
                 raise ValueError('当前任务已变化')
         # 使用已有工位锁串行检查所有权；不通过嵌套写锁升级只读锁。
-        identity = execution.enter(base, coordination=False)
+        identity = execution.enter(base, coordination=False, cleanup=old if same else None)
         if same:
             operation = old
             if operation['phase'] == 'finalizing':
@@ -340,6 +340,8 @@ def correction_readback(base, operation_id, receipt):
         if len(found) != 1:
             raise ValueError('没有唯一匹配的清理成果更正')
         candidate = found[0]
+        from workflow import execution
+        execution.require_target(base, candidate['packet']['issue_key'], correction_id=operation_id)
         verified = task_handoff.verify_readback(candidate, receipt)
         if verified.get('status') == 'not_sent':
             raise ValueError('成果更正尚未保存，保留待办；不要将未发送标记为已同步')

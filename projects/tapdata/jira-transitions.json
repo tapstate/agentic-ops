@@ -140,6 +140,21 @@
           "auto_extract": false,
           "confirm_when": "value-options-dependencies-owner-change",
           "depends_on": []
+        },
+        "original_pr_url": {
+          "jira_id": "customfield_10372",
+          "aliases": [
+            "customfield_10372",
+            "Original PR URL"
+          ],
+          "value_type": "string",
+          "source": [],
+          "required_when": false,
+          "collect_at": "pr_review",
+          "decision_owner": "Engineering DRI",
+          "auto_extract": false,
+          "confirm_when": "value-options-dependencies-owner-change",
+          "depends_on": []
         }
       },
       "transitions": [

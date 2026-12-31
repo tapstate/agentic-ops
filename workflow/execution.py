@@ -54,8 +54,76 @@ def _save(base, current, control):
     task_store._write_json_atomic(task_store.current_path(base), current)
 
 
-def enter(base, coordination=True):
+PROJECT_TARGET = 'AGENTICOPS_PROJECT_TARGET'
+
+
+def require_target(base, issue=None, *, cleanup=None, action=None, correction_id=None):
+    """项目启动的会话只认本次选定的工位、票和已有运行，不授予写权限。"""
+    raw = os.environ.get(PROJECT_TARGET)
+    if raw is None:
+        return  # 直接从业务工位启动仍沿用原执行与交接协议。
+    from workflow import station_context
+    target = json.loads(raw)
+    if not isinstance(target, dict) or not target.get("issue_key"):
+        raise ValueError("项目概览会话只读，请从该票的独立工位会话继续")
+    binding = station_context.read_binding(base)
+    if any(target.get(k) != binding[k] for k in ("station_id", "project", "product_root")) or (
+            target.get("station") != str(task_store.station_path(base))):
+        raise ValueError("项目会话绑定的工位已变化，请重新选位")
+    state = task_store.read_current(base)
+    current = state["current"]
+    expected = task_store.validate_issue_key(target["issue_key"])
+    run = target.get("run_id")
+    original = target.get("operation_id")
+    if correction_id is not None:
+        # 只验原清理的更正回执，不进入或接管该工位现在的任务。
+        from workflow import project_selection, station_operation
+        matching = [(run_id, note["packet"]["issue_key"])
+                    for op_id, run_id, note in project_selection.corrections(station_operation.read(base))
+                    if op_id == correction_id]
+        if (len(matching) != 1 or matching[0][1] != expected or issue != expected
+                or (run and run != matching[0][0]) or (original and original != correction_id)):
+            raise ValueError("项目会话与原清理更正的票或运行不符")
+        return
+    if ((issue and task_store.validate_issue_key(issue) != expected)
+            or (current and current["issue_key"] != expected)
+            or (current and run and current["run_id"] != run)):
+        raise ValueError("项目会话的任务或原运行已变化，请返回原任务核验")
+    if current:
+        if not run and (state.get("execution_control") or {}).get("session_id") != session_id():
+            raise ValueError("选位后已有新运行，请重新核对任务和交接")
+        return
+    # 独立补录从不建立 current，接管和清理也各有一段仅由操作日志标识的恢复窗口。
+    from workflow import jira_backfill, project_selection, station_operation
+    operation = station_operation.read(base)
+    pending = operation if operation and operation["status"] != "done" else None
+    if pending:
+        key = project_selection.operation_issue(pending)
+        if ((key != expected and not (key is None and pending["kind"] == "clean" and run == pending["run_id"]))
+                or (original and original != pending["operation_id"])
+                or (run and run != pending["run_id"])):
+            raise ValueError("项目会话与工位未结操作不符，请返回原任务核验")
+        if pending["kind"] == "clean" and cleanup != pending and not (
+                action == "claim" and original == pending["operation_id"] and run == pending["run_id"]):
+            raise ValueError("任务已解绑，仅可核实交接并沿原清理操作收尾")
+    elif run:
+        raise ValueError("项目会话的任务或原运行已变化，请返回原任务核验")
+    intents = [row for row in jira_backfill.load(base)["operations"].values() if row["status"] == "intent"]
+    if any(row["request"]["issue_key"] != expected or (original and row["operation_id"] != original)
+           for row in intents):
+        raise ValueError("项目会话与未结 Jira 写入不符，请核对原票和操作")
+    if action and original and not pending and not intents:
+        raise ValueError("原操作已结清，请重新核对工位")
+    from workflow import jira_coordination, jira_worklog
+    if (any(row["issue_key"] != expected for row in jira_coordination.pending(base))
+            or any(row["issue_key"] != expected and row["status"] in ("active", "intent")
+                   for row in jira_worklog.all_pending(base))):
+        raise ValueError("工位还有其它票的旧协调写入或在途工时，请先回到原任务核实")
+
+
+def enter(base, coordination=True, *, cleanup=None):
     """调用者持有工位锁；首次有效会话自动占用，其它会话须显式交接。"""
+    require_target(base, cleanup=cleanup, action="enter")
     identity = session_id()
     current = task_store.read_current(base)
     control = current.get('execution_control')
@@ -106,6 +174,7 @@ def claim(base, executor, expected_control_digest=None, conflict_check_ref=None,
         raise ValueError('接管需要执行者说明')
     with task_store.task_state_lock(base, execution=False):
         current = task_store.read_current(base)
+        require_target(base, action="claim")
         old = current.get('execution_control')
         validate(old)
         if old and old['session_id'] == identity:

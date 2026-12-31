@@ -823,11 +823,12 @@ def main():
         p.add_argument("--checkpoint", choices=("intake", "design_review", "acceptance", "pr_review", "transition"), required=True)
         p.add_argument("--input", required=True)
         p.add_argument("--dir", default=".")
-    for name in ("backfill-plan", "backfill-prepare", "backfill-readback",
+    for name in ("backfill-plan", "backfill-prepare", "backfill-readback", "backfill-status",
+                 "backfill-comment-prepare", "backfill-comment-readback",
                  "merged-plan", "merged-prepare", "merged-readback"):
         backfill = sub.add_parser(name)
         backfill.add_argument("--issue-key", required=True)
-        backfill.add_argument("--input", required=True)
+        backfill.add_argument("--input", required=name != "backfill-status")
         backfill.add_argument("--dir", default=".")
     p = sub.add_parser("pr-read-request", help="根据提审表单生成定向字段请求")
     p.add_argument("--issue-key", required=True)
