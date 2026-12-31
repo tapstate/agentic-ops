@@ -2,12 +2,13 @@
 set -euo pipefail
 
 install_root="${AGENTIC_OPS_HOME:-$HOME/.agentic-ops}"
+confirm_python=0
 repository="git@github.com:tapstate/agentic-ops.git"
 branch="main"
 source_pool="$HOME/.agentic-ops-repos"
 
 usage() {
-  printf '用法：install.sh [--install-home <目录>] [--repository <Git URL>] [--branch <分支>] [--source-pool <目录>]\n'
+  printf '用法：install.sh [--install-home <目录>] [--repository <Git URL>] [--branch <分支>] [--source-pool <目录>] [--confirm-python-download]\n'
 }
 
 while [ "$#" -gt 0 ]; do
@@ -32,6 +33,10 @@ while [ "$#" -gt 0 ]; do
       source_pool="$2"
       shift 2
       ;;
+    --confirm-python-download)
+      confirm_python=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -48,29 +53,21 @@ ao_stage="检查安装条件"
 trap 'ao_status=$?; printf "[AgenticOps][安装][失败] %s（退出码=%s）\n" "$ao_stage" "$ao_status" >&2; exit "$ao_status"' ERR
 printf '[AgenticOps][安装][进行] %s\n' "$ao_stage" >&2
 
-missing=""
-for command_name in git python3; do
-  if ! command -v "$command_name" >/dev/null 2>&1; then
-    missing="${missing}${missing:+, }${command_name}"
-  fi
-done
-if [ -n "$missing" ]; then
-  printf '[AgenticOps][安装][失败] 缺少安装依赖：%s（退出码=2）\n' "$missing" >&2
+command -v git >/dev/null || { echo '安装需要 Git。' >&2; exit 2; }
+[[ -n $install_root ]] || { echo '安装目录不能为空。' >&2; exit 2; }
+install_root="${install_root%/}"
+if [[ -z $install_root || -e $install_root || -L $install_root ]]; then
+  printf '[AgenticOps][安装][失败] 安装目录已存在：%s。已安装时请用 agenticops update，环境损坏时请核实后使用 repair-python。其它目录请保留并更换安装位置。\n' "$install_root" >&2
   exit 2
 fi
-
-# stdin 安装尚无产品辅助模块，只做同一 3.12 基线的启动检查。
-install_python="${AGENTIC_OPS_PYTHON:-${AO_PRODUCT_PYTHON:-$(command -v python3.12 || command -v python3)}}"
-if ! "$install_python" -I -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)'; then
-  printf '[AgenticOps][安装][失败] 需要 Python 3.12.x；请设置 AGENTIC_OPS_PYTHON 为已准备的解释器（退出码=2）\n' >&2
-  exit 2
-fi
-python3() { "$install_python" -I "$@"; }
-
-if [ -e "$install_root" ]; then
-  printf '[AgenticOps][安装][失败] 安装目录已存在：%s；请使用 agenticops update 更新（退出码=2）\n' "$install_root" >&2
-  exit 2
-fi
+# 同一父目录内准备受信版本。取消或校验失败时只移除本次临时副本。
+parent="$(dirname -- "$install_root")"
+mkdir -p -- "$parent"
+parent="$(CDPATH= cd -- "$parent" && pwd -P)"
+destination="$parent/$(basename -- "$install_root")"
+scratch="$(mktemp -d "$parent/.agenticops-install.XXXXXXXX")"
+trap 'rm -rf -- "$scratch"' EXIT
+install_root="$scratch/product"
 
 ao_stage="下载产品（分支=${branch}）"
 printf '[AgenticOps][安装][进行] %s\n' "$ao_stage" >&2
@@ -99,12 +96,28 @@ fi
 git -C "$install_root" -c promisor.quiet=true sparse-checkout set "${install_paths[@]}"
 git -C "$install_root" -c promisor.quiet=true checkout --quiet "$branch"
 
+ao_stage="准备 Python 3.12"
+# 只用检出提交中的辅助脚本，不载入调用方工作目录的脚本或环境。
+if [[ ! -f "$install_root/bootstrap/python-bootstrap.sh" ]]; then
+  echo '目标提交尚未支持独立 Python 引导，请使用该版本自己的安装脚本。' >&2
+  exit 2
+fi
+. "$install_root/bootstrap/python-bootstrap.sh"
+if install_python="$(ao_find_python "$install_root")"; then
+  printf '[AgenticOps][Python] 复用 %s\n' "$install_python" >&2
+else
+  rc=$?
+  [[ $rc == 1 ]] || exit "$rc"
+  if [[ $confirm_python == 1 ]]; then set -- --confirm-python-download; fi
+  bash "$install_root/bootstrap/python-download.sh" install "$destination" "$@"
+  install_python="$install_root/.local/python/bin/python3.12"
+fi
+
+python3() { "$install_python" -I "$@"; }
+
 ao_stage="保存安装配置"
 printf '[AgenticOps][安装][进行] %s\n' "$ao_stage" >&2
 current_ref="$(git -C "$install_root" rev-parse HEAD)"
-if [ -f "$install_root/bootstrap/python_runtime.py" ]; then
-  install_python="$(python3 "$install_root/bootstrap/python_runtime.py" prepare --root "$install_root")"
-fi
 source_pool="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).expanduser().resolve())' "$source_pool")"
 python3 "$install_root/bootstrap/product_state.py" \
   --product-root "$install_root" write \
@@ -112,6 +125,18 @@ python3 "$install_root/bootstrap/product_state.py" \
   --current-ref "$current_ref" --source-pool "$source_pool"
 python3 "$install_root/bootstrap/station_registry.py" \
   --product-root "$install_root" initialize
+
+# 保留其它进程先创建的目录；虚拟环境在最终位置生成，不能移动已写入绝对路径的环境。
+"$install_python" -IB -c 'import os,sys
+src,dst=sys.argv[1:]
+os.mkdir(dst, 0o700)
+os.rename(src,dst)' "$install_root" "$destination"
+if [[ $install_python == "$install_root/.local/python/bin/python3.12" ]]; then
+  install_python="$destination/.local/python/bin/python3.12"
+fi
+install_root="$destination"
+ao_stage="创建产品环境（中断后可用安装目录的 ./agenticops repair-python --writers-stopped 恢复）"
+python3 "$install_root/bootstrap/python_runtime.py" prepare --root "$install_root" >/dev/null
 
 printf '[AgenticOps][安装][完成] 产品已安装\n'
 printf '  安装目录：%s\n' "$install_root"

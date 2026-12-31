@@ -22,6 +22,7 @@ class ProductAccessTests(unittest.TestCase):
         (self.root / 'bootstrap').mkdir()
         shutil.copyfile(ROOT / 'bootstrap/product_access.py', self.root / 'bootstrap/product_access.py')
         shutil.copyfile(ROOT / 'bootstrap/python_runtime.py', self.root / 'bootstrap/python_runtime.py')
+        shutil.copyfile(ROOT / 'bootstrap/python-bootstrap.sh', self.root / 'bootstrap/python-bootstrap.sh')
 
     def process(self, code, *args, pass_fds=(), env=None):
         process = subprocess.Popen([sys.executable, '-u', '-c', code, str(self.root), *args],
@@ -172,7 +173,7 @@ runpy.run_path(sys.argv[1]+"/reader.py",run_name="__main__")'''
                 target = custom if setting else self.root if script == 'setup.sh' else home / '.agentic-ops'
                 target.mkdir(parents=True, exist_ok=True)
                 with self.subTest(script=script, setting=setting), access.lease(target):
-                    environment = dict(os.environ, HOME=str(home))
+                    environment = dict(os.environ, HOME=str(home), AGENTIC_OPS_PYTHON=sys.executable)
                     environment.pop(access.LEASE_ENV, None)
                     if setting is None:
                         environment.pop('AGENTIC_OPS_HOME', None)

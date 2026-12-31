@@ -32,7 +32,7 @@ Agent 按需找回或创建独立工位。能在原对话办理时，方案、�
 (d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && git clone -q --depth 1 -n -b main git@github.com:tapstate/agentic-ops.git "$d" && git -C "$d" show HEAD:bootstrap/install.sh > "$d/install.sh" && bash "$d/install.sh")
 ```
 
-安装前请准备 Python 3.12.x。安装时不下载业务源码。[自定义路径](usage/git-ssh-install.md) · [用 gh 获取脚本](usage/gh-one-click-install.md)
+安装程序优先复用本机 Python 3.12，找不到时会请你确认是否下载到安装目录。无需切换系统 Python，也不会下载业务源码。[自定义路径](usage/git-ssh-install.md) · [用 gh 获取脚本](usage/gh-one-click-install.md)
 
 ## 安装目录会话
 

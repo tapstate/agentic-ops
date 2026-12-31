@@ -8,7 +8,11 @@
 
 ## 产品专用 Python
 
-安装前准备 Python 3.12.x。可使用 `AGENTIC_OPS_PYTHON` 指定解释器的绝对路径。
+安装会查找本机可用的 Python 3.12.x，包括 PATH、uv 本地安装和常用的 pyenv 目录。要指定现有解释器，可在执行安装脚本时设置 `AGENTIC_OPS_PYTHON` 为绝对路径。显式配置无效时先修正配置。
+
+找不到时，安装器会显示版本、来源和目标位置。确认后从 [Astral 发布页](https://github.com/astral-sh/python-build-standalone/releases/tag/20261215)下载适用平台的 CPython 3.12.16，核对固定 SHA-256 后解压到安装目录的 `.local/python`。支持 macOS、Linux（glibc 或 musl）的 arm64 和 x86_64，需要 curl、tar 和 sha256sum 或 shasum。取消、下载失败或校验不符时可重新运行原命令。
+
+没有交互终端时默认不下载。研发同意本次下载后，将终端安装命令中的 `bash "$d/install.sh"` 换成 `bash "$d/install.sh" --confirm-python-download`。该参数不会强制重复下载。
 
 ## 自定义安装
 

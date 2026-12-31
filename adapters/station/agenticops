@@ -2,10 +2,17 @@
 # 由 AgenticOps 生成；从工位绑定解析中央入口，不保存第二份配置。
 set -euo pipefail
 
-entry_path="$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$0")"
+# 此路径只用于找到解释器；执行前重新核对工位归属。
+expected_root=__AO_SHELL_HOME__
+python="$expected_root/.local/venv/product/bin/python"
+if [[ ! -x $python ]]; then
+  echo "AgenticOps：产品解释器不可用，请从原安装目录核实或修复：$expected_root" >&2
+  exit 2
+fi
+entry_path="$("$python" -IB -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$0")"
 station="$(CDPATH= cd -- "$(dirname -- "$entry_path")" && pwd -P)"
 binding="$station/.agenticops/station.json"
-product_root="$(python3 - "$binding" <<'PY'
+product_root="$("$python" -IB - "$binding" "$expected_root" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -23,6 +30,8 @@ if not isinstance(root, str) or not root:
 source_pool = document.get("source_pool")
 if not isinstance(source_pool, str) or not source_pool or not Path(source_pool).is_absolute():
     raise SystemExit("AgenticOps：工位绑定缺少 source_pool，请使用原版本受控解绑并重建")
+if Path(root).resolve() != Path(sys.argv[2]).resolve():
+    raise SystemExit("AgenticOps：入口与工位绑定不一致，请核对原安装并刷新工位")
 print(Path(root).resolve())
 PY
 )"

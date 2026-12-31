@@ -80,6 +80,9 @@ def write_json_atomic(path, document):
 def replacements(install_root, project, manifest=None):
     values = {
         "__AGENTIC_OPS_HOME__": str(install_root.resolve()),
+        "__AO_SHELL_HOME__": shlex.quote(str(install_root.resolve())),
+        "__AO_PRODUCT_PYTHON__": shlex.quote(str(install_root.resolve() / ".local/venv/product/bin/python")),
+        "__AO_TASK_SCRIPT__": shlex.quote(str(install_root.resolve() / "workflow/task.py")),
         "__AGENTIC_OPS_PROJECT__": project,
     }
     return values

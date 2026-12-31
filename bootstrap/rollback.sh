@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AO_PRODUCT_SHELL_BEGIN
-exec python3 -c 'import sys; from pathlib import Path; p=Path(sys.argv[1]).resolve(); l=p.parents[1]/"bootstrap/product_access.py"; n={"__file__":str(l),"_AO_LOADER_SOURCE":l.read_bytes()}; exec(compile(n["_AO_LOADER_SOURCE"],str(l),"exec"),n); raise SystemExit(n["shell_entry"](str(p),sys.argv[2:]))' "$0" "$@"
+set -euo pipefail
+root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
+. "$root/bootstrap/python-bootstrap.sh"
+ao_python_entry "$root/bootstrap/rollback.sh" "$root" "$@"
 # AO_PRODUCT_SHELL_END
 set -euo pipefail
 
@@ -27,6 +30,14 @@ previous_ref="$(python3 "$state_tool" --product-root "$install_root" read --fiel
 test -n "$previous_ref" || { printf '[AgenticOps][回退][失败] 没有可回退版本（退出码=2）\n' >&2; exit 2; }
 current_ref="$(git -C "$install_root" rev-parse HEAD)"
 git -C "$install_root" cat-file -e "${previous_ref}^{commit}"
+if [[ -z "$(git -C "$install_root" ls-tree "$previous_ref" -- bootstrap/python-bootstrap.sh)" ]]; then
+  # 旧版首次启动先从 PATH 找 python3，不能用当前产品 shell 内的同名函数代替。
+  legacy_python="$(type -P python3 || true)"
+  if [[ -z $legacy_python ]] || ! "$legacy_python" -c 'import sys, pathlib; sys.exit(sys.version_info < (3, 9))'; then
+    echo '[AgenticOps][回退][失败] 旧入口需要 PATH 中可用的 python3（至少 3.9），请先恢复原启动条件。未切换版本。' >&2
+    exit 2
+  fi
+fi
 python3 "$install_root/bootstrap/station_compatibility.py" \
   --product-root "$install_root" check-upgrade \
   --current-ref "$current_ref" --target-ref "$previous_ref" --operation rollback

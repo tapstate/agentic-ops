@@ -14,4 +14,4 @@ gh auth login --hostname github.com --git-protocol ssh --skip-ssh-key --scopes r
 (s=$(gh api -H 'Accept: application/vnd.github.raw' 'repos/tapstate/agentic-ops/contents/bootstrap/install.sh?ref=main') && test -n "$s" && bash -c "$s")
 ```
 
-成功后打开[安装目录](../usage-guide.md#安装目录会话)。若 `gh api` 被拒绝，检查当前账号的仓库读取权限和 `repo` 授权。
+若无终端且已明确同意[下载 Python](git-ssh-install.md#产品专用-python)，将上面的 `bash -c "$s"` 换成 `bash -c "$s" -- --confirm-python-download`。成功后打开[安装目录](../usage-guide.md#安装目录会话)。若 `gh api` 被拒绝，检查当前账号的仓库读取权限和 `repo` 授权。

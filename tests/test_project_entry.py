@@ -121,6 +121,144 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         return json.loads(result.stdout)
 
+    def python_environment(self):
+        """隐藏验收进程注入的解释器；临时 PATH 只暴露本次用例需要的系统工具。"""
+        tools = self.root / 'shell-tools'
+        tools.mkdir()
+        for name in ('bash', 'sh', 'git', 'env', 'cat', 'pwd', 'mkdir', 'basename', 'dirname',
+                     'mktemp', 'readlink', 'mv', 'rm', 'ps', 'uname', 'getconf', 'ldd',
+                     'sha256sum', 'shasum', 'chmod', 'rmdir', 'ln', 'cp', 'touch', 'tr', 'sort', 'grep', 'sed', 'head', 'awk', 'cut'):
+            if source := shutil.which(name):
+                (tools / name).symlink_to(source)
+        home = self.root / 'python home'
+        home.mkdir()
+        return dict(HOME=str(home), PATH=str(tools), GIT_CONFIG_GLOBAL=str(self.root / 'gitconfig'),
+                    GIT_CONFIG_NOSYSTEM='1', GIT_ALLOW_PROTOCOL='file', GIT_NO_LAZY_FETCH='1',
+                    LANG='en_US.UTF-8', AGENTIC_OPS_PYTHON='', UV_PYTHON_INSTALL_DIR=str(home / 'uv'),
+                    PYENV_ROOT=str(home / 'pyenv'))
+
+    def test_install_finds_local_uv_then_ignores_default_python(self):
+        env = self.python_environment()
+        tools = Path(env['PATH'])
+        destination = self.root / "product 'two"
+        marker = self.root / 'default-used'
+        for name, script in (
+            ('uv', 'test "$*" = "python find --no-python-downloads 3.12" || exit 9\n'
+                   'printf "%s\\n" ' + shlex.quote(sys.executable)),
+            ('python3', 'echo wrong >> ' + shlex.quote(str(marker)) + '; exit 1'),
+            ('curl', 'exit 93'),
+        ):
+            (tools / name).write_text('#!/bin/sh\n' + script + '\n')
+            (tools / name).chmod(0o755)
+        cmd = ['bash', str(self.seed / 'bootstrap/install.sh'), '--repository', str(self.seed),
+               '--install-home', str(destination), '--branch', 'channel']
+        invalid = self.run_cmd(*cmd, env=dict(env, AGENTIC_OPS_PYTHON='/missing/python'),
+                               check=False)
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn('AGENTIC_OPS_PYTHON', invalid.stderr)
+        self.assertFalse(destination.exists())
+        result = self.run_cmd(*cmd, '--confirm-python-download', env=env)
+        self.assertIn('复用', result.stderr)
+        self.assertFalse((destination / '.local/python').exists())
+        self.assertTrue(marker.exists())
+        marker.unlink()
+        (tools / 'uv').unlink()
+        self.run_cmd(str(destination / 'agenticops'), 'version', env=env)
+        self.assertFalse(marker.exists())
+        (tools / 'python3').unlink()
+        place = self.root / "works 'here"
+        self.run_cmd(str(destination / 'agenticops'), 'station', 'init', '--station', str(place),
+                     '--project', 'tapdata', '--agent', 'codex', env=env)
+        self.run_cmd(str(place / 'agenticops'), 'station', 'doctor', env=env)
+        self.run_cmd(str(destination / 'agenticops'), 'update', '--check', env=env)
+
+    def test_download_requires_consent_and_verified_archive(self):
+        env = self.python_environment()
+        tools = Path(env['PATH'])
+        marker = self.root / 'curl-invoked'
+        tar = self.root / 'tar-invoked'
+        (tools / 'curl').write_text('#!/bin/sh\necho curl >> ' + shlex.quote(str(marker)) +
+            '\nwhile [ "$1" != --output ]; do shift; done\nprintf bad > "$2"\n')
+        (tools / 'tar').write_text('#!/bin/sh\necho tar > ' + shlex.quote(str(tar)) + '\nexit 3\n')
+        for exe in ('curl', 'tar'):
+            (tools / exe).chmod(0o755)
+        # 在临时检出内直接测试确认边界，测试机即使有系统 3.12 也不会跳过该分支。
+        cmd = ['bash', str(self.seed / 'bootstrap/python-download.sh'), 'install', str(self.install)]
+        result = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--confirm-python-download', result.stderr)
+        self.assertFalse(marker.exists())
+        master, slave = pty.openpty()
+        try:
+            os.write(master, b'n\n')
+            denied = subprocess.run(cmd, env=env, stdin=slave, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertIn('已取消', denied.stderr)
+            self.assertFalse(marker.exists())
+        finally:
+            os.close(slave)
+            os.close(master)
+        rejected = self.run_cmd(*cmd, '--confirm-python-download', env=env, check=False)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('SHA-256 校验失败', rejected.stderr)
+        self.assertEqual(marker.read_text(), 'curl\n')
+        self.assertFalse(tar.exists())
+        self.assertFalse((self.seed / '.local/python').exists())
+        self.assertFalse(list((self.seed / '.local').glob('.python-install.*')))
+
+    def test_python_repair_requires_stop_and_preserves_station(self):
+        from bootstrap import product_access
+        env = self.python_environment()
+        (Path(env['PATH']) / 'python3.12').symlink_to(sys.executable)
+        paths = [self.install / '.local/product.json', self.install / '.local/stations.json',
+                 self.station / '.agenticops/current-task.json', self.station / '.agenticops/station.json',
+                 self.station / '.agenticops/init.json']
+        before = [p.read_bytes() for p in paths]
+        cli = str(self.install / 'agenticops')
+        venv = self.install / '.local/venv/product'
+        (venv / 'bin/python').unlink()
+        (venv / 'retain').write_text('old')
+        self.assertIn('repair-python', self.run_cmd(cli, 'version', env=env, check=False).stderr)
+        self.assertNotEqual(self.run_cmd(cli, 'repair-python', env=env, check=False).returncode, 0)
+        with product_access.lease(self.install):
+            blocked = self.run_cmd(cli, 'repair-python', '--writers-stopped', env=env, check=False)
+            self.assertNotEqual(blocked.returncode, 0)
+        self.assertFalse((venv / 'bin/python').exists())
+        self.run_cmd(cli, 'repair-python', '--writers-stopped', env=env)
+        self.assertTrue((venv / 'bin/python').exists())
+        self.assertEqual(['old'], [p.read_text() for p in (self.install / '.local').glob('python-backup-*/product/retain')])
+        (venv / 'pyvenv.cfg').unlink()
+        self.assertIn('repair-python', self.run_cmd(cli, 'version', env=env, check=False).stderr)
+        self.run_cmd(cli, 'repair-python', '--writers-stopped', env=env)
+        self.assertTrue((venv / 'pyvenv.cfg').is_file())
+        self.run_cmd(str(self.station / 'agenticops'), 'station', 'doctor', env=env)
+        self.assertEqual(before, [p.read_bytes() for p in paths])
+
+    def test_repair_accepts_only_local_download_staging(self):
+        # 用真实 3.12 模拟下载并校验完毕的暂存目录，离线覆盖从暂存到正式位置的切换。
+        local = self.install / '.local'
+        (local / 'venv/product/bin/python').unlink()
+        old = local / 'python'
+        old.mkdir()
+        (old / 'marker').write_text('old')
+        for folder in ('unrelated', '.python-repair.abcdefgh'):
+            staged = local / folder / 'python/bin/python3.12'
+            staged.parent.mkdir(parents=True)
+            staged.symlink_to(sys._base_executable)
+            result = self.run_cmd(str(staged), '-IB', str(self.install / 'bootstrap/python_runtime.py'),
+                                  'repair', '--root', str(self.install), '--writers-stopped',
+                                  '--downloaded', check=False)
+            if folder == 'unrelated':
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn('下载暂存位置', result.stderr)
+                self.assertTrue((old / 'marker').is_file())
+            else:
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertFalse(staged.exists())
+                self.assertTrue((old / 'bin/python3.12').is_file())
+                self.assertEqual(['old'], [p.read_text() for p in local.glob('python-backup-*/python/marker')])
+        self.assertTrue((local / 'venv/product/bin/python').is_file())
+
     def test_install_commands_as_documented_from_empty_directory(self):
         # 只把文档中的产品仓库重定向到临时本地 Git，两个入口都不得使用真实账号。
         for name in ("AGENTS.md", "CLAUDE.md", ".agentic-ops-source"):

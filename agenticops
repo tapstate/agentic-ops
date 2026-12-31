@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 # AO_PRODUCT_SHELL_BEGIN
-exec python3 -c 'import sys; from pathlib import Path; p=Path(sys.argv[1]).resolve(); l=p.parents[0]/"bootstrap/product_access.py"; n={"__file__":str(l),"_AO_LOADER_SOURCE":l.read_bytes()}; exec(compile(n["_AO_LOADER_SOURCE"],str(l),"exec"),n); raise SystemExit(n["shell_entry"](str(p),sys.argv[2:]))' "$0" "$@"
+set -euo pipefail
+script="$0"
+while [[ -L $script ]]; do
+  link="$(readlink "$script")"
+  if [[ $link == /* ]]; then script="$link"; else script="$(dirname -- "$script")/$link"; fi
+done
+root="$(CDPATH= cd -- "$(dirname -- "$script")" && pwd -P)"
+if [[ ${1:-} == install && ! -e "$root/.local/product.json" ]]; then
+  shift
+  exec bash "$root/bootstrap/install.sh" "$@"
+fi
+. "$root/bootstrap/python-bootstrap.sh"
+ao_python_entry "$root/agenticops" "$root" "$@"
 # AO_PRODUCT_SHELL_END
 set -euo pipefail
 
@@ -11,6 +23,7 @@ usage() {
   cat <<'EOF'
 用法：
   agenticops install [install 参数]
+  agenticops repair-python --writers-stopped [--confirm-python-download]
   agenticops setup [--source-pool <目录>]
   agenticops agents
   agenticops project <open|status|prepare|start> --project <项目> [参数]

@@ -6,7 +6,7 @@
 
 ## `gh auth status` 或安装命令失败
 
-先核实 Git 和 [Git SSH 读取权限](../security/git-ssh-access.md)。若 Python 3.12 未被发现，可[指定解释器](git-ssh-install.md#产品专用-python)。原安装的解释器不可用时，按[恢复说明](update-and-rollback.md#python-312-升级与回退)处理。仅使用 [gh 安装](gh-one-click-install.md)时需要 GitHub CLI 和对应仓库的访问权限。
+先核实 Git 和 [Git SSH 读取权限](../security/git-ssh-access.md)。若已有 Python 3.12 未被发现，可[指定解释器](git-ssh-install.md#产品专用-python)。原安装的解释器不可用时，按[恢复说明](update-and-rollback.md#python-312-升级与回退)处理。仅使用 [gh 安装](gh-one-click-install.md)时需要 GitHub CLI 和对应仓库的访问权限。
 
 ## 安装目录已存在
 
