@@ -21,7 +21,7 @@ quality.py 的 status/apply 默认省略完整 context、方法定义和历史�
 
 ### 接手已合并的 Jira 交付
 
-从 Jira 的任务范围、PR 关联和 GitHub 原生回读整理全部必需交付项。每项保留仓库、目标分支、最终 Head、实际合并提交和 `merged_at`。范围有歧义时由研发核对。一个 PR 先合入时独立补录已核实的资料，整单状态等所有必需交付达到条件后推进。
+从 Jira 的任务范围、PR 关联和 GitHub 原生回读整理全部必需交付项。每项保留仓库、目标分支、最终 Head、实际合并提交和 `merged_at`。范围有歧义时由研发核对。TapData 缺陷须有符合项目配置的主交付仓，只有测试仓 PR 时仍待补齐主交付。同一仓库同一提交的树回读互相矛盾时，先核实原证据。一个 PR 先合入时独立补录已核实的资料，整单状态等所有必需交付达到条件后推进。
 
 `jira_status.py merged-plan --issue-key <key> --input <文件>` 接受 `snapshot` 和 `acceptance`。前者是本次同连接 Jira 快照，包括实时状态、transitions.fields、字段元数据、当前用户、更新时间和归属标记。后者复用外部验收清单的范围、关联 PR、质量证据与实际确认，Jira 数据统一取本次 `snapshot`。同仓、同目标分支有多条必需 PR 时，各 `repositories` 元素使用 `delivery_target: owner/repo@目标分支#PR编号`，范围、用例及报告沿用该标识。无活动 run 时可直接使用。原工位有同一任务时继续核对归属及当前候选。
 

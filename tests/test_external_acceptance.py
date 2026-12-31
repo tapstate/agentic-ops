@@ -661,6 +661,73 @@ class ExternalAcceptanceTests(unittest.TestCase):
         pr['checks']['jobs'][1].update(name='Nightly', conclusion='FAILURE')
         self.assertIn(TARGET + ':ci', jira_merged.plan(self.base, ISSUE, packet)['blockers'])
 
+    def test_external_defect_requires_product_delivery_without_restricting_other_tasks(self):
+        tests = 'tapdata/t-layer3-test'
+        packet = json.loads(json.dumps(self.merged_packet()).replace(REPO, tests))
+        acceptance = packet['acceptance']
+        report = self.check(acceptance)
+        acceptance['scope_confirmation'] = confirmation(report['scope_digest'])
+        acceptance['acceptance_confirmation'] = confirmation(report['acceptance_digest'])
+        self.confirm_release_impact(packet)
+        plan = jira_merged.plan(self.base, ISSUE, packet)
+        self.assertEqual(['primary_delivery'], plan['blockers'])
+        self.assertEqual(['customfield_10372'], plan['missing_fields'])
+        self.assertIsNone(plan['request'])
+        self.assertEqual([], plan['acceptance']['actions']['acceptance']['blocking'])
+        for kind in ('10008', '10010'):
+            other = json.loads(json.dumps(self.packet(kind)).replace(REPO, tests))
+            self.assertNotIn('primary_delivery', self.check(other)['actions']['delivery']['blocking'])
+
+    def test_product_and_test_delivery_requires_product_url_and_both_merges(self):
+        packet = self.merged_packet()
+        acceptance = packet['acceptance']
+        tests = json.loads(json.dumps(acceptance).replace(REPO, 'tapdata/t-layer3-test'))
+        target, = tests['scope']['delivery_targets']
+        acceptance['repositories'].extend(tests['repositories'])
+        acceptance['verification'].update(tests['verification'])
+        acceptance['scope']['verification_facts'].update(tests['scope']['verification_facts'])
+        acceptance['scope']['delivery_targets'].append(target)
+        for case, result in zip(tests['scope']['criteria'], tests['observations']):
+            case['id'] += '-test'
+            result['criterion_id'] = case['id']
+            acceptance['scope']['criteria'].append(case)
+            acceptance['observations'].append(result)
+        for name, reports in acceptance['verification'].items():
+            for report in reports.values():
+                report['dependency_revisions'] = {target if name == TARGET else TARGET: SHA}
+        for result in acceptance['observations']:
+            result['execution']['dependency_revisions'] = {TARGET if result['criterion_id'].endswith('-test') else target: SHA}
+        report = self.check(acceptance)
+        acceptance['scope_confirmation'] = confirmation(report['scope_digest'])
+        acceptance['acceptance_confirmation'] = confirmation(report['acceptance_digest'])
+        plan = self.approve_merge_plan(packet)
+        self.assertEqual({TARGET, target}, {r['target'] for r in plan['deliveries']})
+        test_pr = tests['repositories'][0]['pr']
+        fields = packet['snapshot']['issue']['fields']
+        fields['customfield_10372'] = test_pr['url']
+        self.assertIn('customfield_10372', jira_merged.plan(self.base, ISSUE, packet)['missing_fields'])
+        fields['customfield_10372'] = acceptance['repositories'][0]['pr']['url']
+        test_pr['state'] = 'OPEN'
+        self.assertIn(target + ':merge', jira_merged.plan(self.base, ISSUE, packet)['blockers'])
+
+    def test_inconsistent_trees_for_one_commit_never_reuse_head_reports(self):
+        packet = self.merged_packet()
+        row = packet['acceptance']['repositories'][0]
+        original = row['pr']
+        other = 'e' * 40
+        for change in ({'head_tree': other, 'merge_tree': other},
+                       {'merge_sha': SHA, 'merge_tree': other},
+                       {'merge_sha': SHA, 'head_tree': None, 'merge_tree': other}):
+            with self.subTest(change=change):
+                row['pr'] = dict(original, **change)
+                plan = jira_merged.plan(self.base, ISSUE, packet)
+                self.assertIn(TARGET + ':tree_conflict', plan['blockers'])
+                self.assertIsNone(plan['request'])
+                check = next(r for r in plan['acceptance']['checks'] if r['id'] == 'case:fixed-scenario')
+                self.assertEqual('UNKNOWN', check['status'])
+        row['pr'] = dict(original, merge_sha=SHA)
+        self.approve_merge_plan(packet)
+
     def test_merged_version_can_reuse_pr_ci_and_prove_actual_merged_behavior_locally(self):
         packet = self.merged_packet()
         acceptance = packet['acceptance']

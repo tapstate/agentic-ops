@@ -34,10 +34,10 @@ def has_document_content(node):
             isinstance(content, list) and any(has_document_content(child) for child in content))
 
 
-def needed_fields(base, task, snapshot, transition, rule, deliveries):
+def needed_fields(base, task, snapshot, transition, rule, deliveries, profile, status_rules):
     fields = snapshot['issue']['fields']
     packet = jira_collect.collect(base, task, 'transition', jira_status.transition_snapshot(snapshot, transition))
-    required = set(jira_status.scoped_decision_fields(packet, transition, rule, jira_status.config(base, task)))
+    required = set(jira_status.scoped_decision_fields(packet, transition, rule, status_rules))
     screen = (transition or {}).get('fields') or {}
     needed = set()
     versions = issue_versions.rules(base, task)
@@ -55,7 +55,8 @@ def needed_fields(base, task, snapshot, transition, rule, deliveries):
         if not field_is_complete(row):
             needed.add(field)
     if deliveries:
-        pr_urls = {urlsplit(row['url']).path for row in deliveries if row['url']}
+        primary = acceptance_checklist.primary_repositories(profile, status_rules)
+        pr_urls = {urlsplit(row['url']).path for row in deliveries if row['url'] and row['repository'] in primary}
         for field, row in packet['fields'].items():
             if 'original_pr_url' in row['logical_keys'] and row['required'] and field not in needed:
                 value = row['current_jira_value']
@@ -287,7 +288,7 @@ def plan(base, issue, document, current=None):
         local_completion.update(run_id=current['run_id'], stage=current['stage'])
         report['handoff']['local_run'] = {'run_id': current['run_id'], 'stage': current['stage'],
                                           'takeover_version': current.get('facts', {}).get('agenticops_version')}
-    missing = needed_fields(base, task, snapshot, transition, rule, deliveries)
+    missing = needed_fields(base, task, snapshot, transition, rule, deliveries, profile, rules)
     release = release_impact(base, task, identity, snapshot, deliveries, document.get('release_impact'))
     settling = trigger == 'merged' or (already_merged and active is not None)
     if not settled:

@@ -106,6 +106,7 @@
         },
         "merged": {
           "external_settlement": true,
+          "external_primary_domain": "product",
           "local_stages": [
             "ci_validation"
           ],
