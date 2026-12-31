@@ -13,6 +13,8 @@ events 使用事实发生时间 at，时间未知可缺省。required_stages 仅
 请求 source_ref 还可核实约定验收 accepted_at、Jira 同步完成 jira_synced_at、全部必需 PR 的
 required_prs（代号到合并时刻，未合并或未核实填 null）及等待 waits（start、end 区间，已核实无等待用 []）。
 按请求报告秒数，n 为有据样本，unknown 为缺证数。等待合并重叠区间，不从自然历时推算人时。
+直接办理和交接恢复的成功率仅以已核实的布尔结果为分母（*_known），缺证数单列（*_unknown），无分母时为 null。
+同一工时 ID 的记录冲突时，组内 visible 总秒数和归属率为 null，verified_subtotal 仅统计无冲突记录。
 质量复核 quality_review_ref 覆盖 followup。returns、reopens、escapes 分别从首次提审或送验 submitted_at、
 首次可重开 reopenable_at、实际部署 deployed_at 起，提供完整观察截止 observed_until 和事件时间列表 events。
 同因复发 recurrences 与上线遗漏 escapes 均从实际部署时刻起算，按核实的归因分别统计。
@@ -226,18 +228,18 @@ def quality_counts(task):
 def worklogs(task):
     entries, _, conflicts = unique(task.get("worklogs", []))
     matching = defaultdict(list)
-    visible = 0
+    subtotal = 0
     for row in entries:
         seconds = row.get("timeSpentSeconds")
         if type(seconds) is not int or seconds <= 0:
             raise ValueError("工时秒数应为正整数")
-        visible += seconds
+        subtotal += seconds
         ids = [p.get("value", {}).get("id") for p in row.get("properties", [])
                if p.get("key") in (PROPERTY, MCP_PROPERTY) and isinstance(p.get("value"), dict)]
         if len(ids) == 1 and text(ids[0]) and re.fullmatch("[a-f0-9]{64}", ids[0]):
             matching[ids[0]].append(seconds if row.get("category") in CATEGORIES and text(row.get("source_ref")) else None)
     # 同一 Jira ID 的原始记录冲突时可见总秒数未知。不同 ID 的归属属性碰撞仍有可见工时。
-    return Counter(visible=visible, attributed=sum(rows[0] for rows in matching.values() if len(rows) == 1 and rows[0] is not None),
+    return Counter(verified_subtotal=subtotal, attributed=sum(rows[0] for rows in matching.values() if len(rows) == 1 and rows[0] is not None),
                    conflicting_entries=conflicts,
                    conflicts=conflicts + sum(len(rows) > 1 for rows in matching.values()))
 
@@ -287,11 +289,12 @@ def session_cost(tasks):
         handoffs = [r for r in rows if r.get("handoff_started") is True]
         summary = {"group": group, "platform": platform, "version": version, "path": path, "requests": len(rows),
                    "needs_station": len(station), "handoffs": len(handoffs),
-                   "station_need_unknown": sum(type(r.get("requires_station")) is not bool for r in rows),
-                   "direct_unknown": sum(type(r.get("direct")) is not bool for r in station),
-                   "resumed_unknown": sum(type(r.get("handoff_resumed")) is not bool for r in handoffs),
-                   "direct_rate": rate(sum(r.get("direct") is True for r in station), len(station)),
-                   "resumed_rate": rate(sum(r.get("handoff_resumed") is True for r in handoffs), len(handoffs))}
+                   "station_need_unknown": sum(type(r.get("requires_station")) is not bool for r in rows)}
+        for name, field, eligible in (("direct", "direct", station), ("resumed", "handoff_resumed", handoffs)):
+            known = [r[field] for r in eligible if type(r.get(field)) is bool]
+            summary[name + "_known"] = len(known)
+            summary[name + "_unknown"] = len(eligible) - len(known)
+            summary[name + "_rate"] = rate(sum(known), len(known))
         for key in ("extra_projects", "manual_directory_changes", "repeated_inputs"):
             values = [row[key] for row in rows if type(row.get(key)) is int and row[key] >= 0]
             summary[key] = {"n": len(values), "unknown": len(rows) - len(values),
@@ -396,13 +399,14 @@ def analyse(data):
         for counts in windows.values():
             counts["n"] = counts["affected"] + counts["clear"]
             counts["rate"] = rate(counts["affected"], counts["n"])
+        visible = None if logs["conflicting_entries"] else logs["verified_subtotal"]
         stats[group] = dict(counts=dict(totals), followup=windows, completion=rate(totals["completed"], n),
             traceability=rate(totals["traceable"], n), observation_coverage=rate(totals["observed"], n),
             observed_minutes=sum(minutes) if minutes else None,
             unfinished_observed_minutes=sum(unfinished) if unfinished else None,
             fields=dict(fields), valid_field_rate=None if fields["conflicting_fields"] else rate(fields["valid"], fields["due"]),
-            worklog_seconds=dict(logs),
-            worklog_attribution=None if logs["conflicting_entries"] else rate(logs["attributed"], logs["visible"]),
+            worklog_seconds=dict(logs, visible=visible),
+            worklog_attribution=rate(logs["attributed"], visible),
             checks=dict(quality), check_rates={k: rate(value, quality["required"]) for k, value in (
                 ("executed", quality["pass"] + quality["fail"]), ("passed", quality["pass"]),
                 ("status_accepted", quality["status_accept"]), ("human_accepted", quality["human_accept"]))})

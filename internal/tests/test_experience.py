@@ -227,6 +227,39 @@ class ExperienceTests(unittest.TestCase):
         self.assertEqual(1, group["worklog_seconds"]["conflicts"])
         self.assertEqual(8, group["observed_minutes"])
 
+    def test_conflicting_worklog_is_not_zero_and_only_affects_its_group(self):
+        row = self.right["worklogs"][0]
+        self.right["worklogs"] = [dict(row, timeSpentSeconds=n) for n in (60, 120)]
+        groups = analyse(self.data)["groups"]
+        self.assertIsNone(groups["candidate"]["worklog_seconds"]["visible"])
+        self.assertIsNone(groups["candidate"]["worklog_attribution"])
+        self.assertEqual(600, groups["baseline"]["worklog_seconds"]["visible"])
+        self.right["worklogs"] = []
+        self.assertEqual(0, analyse(self.data)["groups"]["candidate"]["worklog_seconds"]["visible"])
+
+    def test_session_rates_only_count_verified_outcomes(self):
+        def summary():
+            return next(row for row in analyse(self.data)["session_cost"] if row["group"] == "candidate")
+
+        request = self.right["events"][0]
+        request.pop("direct")
+        request["handoff_started"] = True
+        missing = summary()
+        for key in ("direct", "resumed"):
+            self.assertEqual(0, missing[key + "_known"])
+            self.assertEqual(1, missing[key + "_unknown"])
+            self.assertIsNone(missing[key + "_rate"])
+        self.right["events"].extend([
+            dict(request, id="direct", direct=True, handoff_started=False),
+            dict(request, id="fallback", direct=False, handoff_resumed=True),
+            dict(request, id="incomplete", direct=1, handoff_resumed=False),
+        ])
+        mixed = summary()
+        self.assertEqual((4, 2, 2, 0.5), tuple(mixed[k] for k in
+                         ("needs_station", "direct_known", "direct_unknown", "direct_rate")))
+        self.assertEqual((3, 2, 1, 0.5), tuple(mixed[k] for k in
+                         ("handoffs", "resumed_known", "resumed_unknown", "resumed_rate")))
+
     def test_conflicting_values_for_one_worklog_make_group_denominator_unknown(self):
         rows = self.right["worklogs"]
         rows.append(deepcopy(rows[0]))
@@ -235,6 +268,8 @@ class ExperienceTests(unittest.TestCase):
         report = analyse(self.data)
         group = report["groups"]["candidate"]
         self.assertEqual(1, group["worklog_seconds"]["conflicting_entries"])
+        self.assertIsNone(group["worklog_seconds"]["visible"])
+        self.assertEqual(600, group["worklog_seconds"]["verified_subtotal"])
         self.assertEqual(600, group["worklog_seconds"]["attributed"])
         self.assertIsNone(group["worklog_attribution"])
         self.assertEqual(1, report["groups"]["baseline"]["worklog_attribution"])
