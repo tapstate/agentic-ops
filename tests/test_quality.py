@@ -3331,6 +3331,121 @@ class QualityTests(unittest.TestCase):
         self.assertTrue(updated["publication_resolved"])
         self.assertEqual(legacy, quality.load(self.base, self.task)["events"][-2])
 
+    def test_collaboration_draft_uses_original_versions_and_one_native_comment(self):
+        from workflow import external_sync
+        self.plan()
+        self.select()
+        with mock.patch("bootstrap.product_version.describe", return_value="main-v1.7-1-01234567"):
+            self.checkpoint("q1-intake")
+        with mock.patch("bootstrap.product_version.describe", return_value="main-v1.7-2-12345678"):
+            self.checkpoint("q2-plan")
+
+        def reviews():
+            return [row for row in external_sync.actions(self.base, self.task)["sync_actions"]
+                    if row["kind"] == "publication_review"]
+
+        state = quality.load(self.base, self.task)
+        original = copy.deepcopy(state)
+        pending = reviews()
+        self.assertEqual(pending, reviews())
+        self.assertEqual(quality.load(self.base, self.task), original)
+        combined = [r for r in pending if "draft_command" in r]
+        self.assertEqual(1, len(combined), pending)
+        command = combined[0]["draft_command"]
+        body, key = command["payload"]["body"], command["payload"]["id"]
+        self.assertLess(body.index("main-v1.7-1"), body.index("main-v1.7-2"))
+        self.assertIn("复用已有用例 1 项", body)
+        self.assertNotIn(self.task["run_id"], body)
+        self.assertNotIn("agenticops_recording_version", self.view()["context"]["facts"])
+        for event in state["events"]:
+            event["context"]["facts"].pop("agenticops_recording_version", None)
+        self.assertEqual(quality.replay(original), quality.replay(state))
+        draft = self.apply("draft", command["payload"])["publications"][key]
+        self.apply("confirm", {"id": key, "digest": draft["digest"], "proof": proof()})
+        prepared = self.apply("prepare_write", {"id": key, "digest": draft["digest"],
+            "comment_transport": {"format": "literal-html-v1", "author_account_id": "fixture-actor"}})
+        operation = prepared["publications"][key]["operation_id"]
+        html = prepared["native_request"]["body"]
+        self.assertIn("main-v1.7-1", html)
+        self.assertIn("复用已有用例 1 项", html)
+        self.apply("receipt", {"id": key, "operation_id": operation, "result": "unknown"})
+        self.assertFalse(any("draft_command" in row for row in reviews()))
+        self.apply("readback", {"id": key, "operation_id": operation, "site": draft["site"],
+            "issue_key": "TAP-123", "comment_id": "501", "author_account_id": "fixture-actor",
+            "body_representation": "literal-html-v1", "body": html, "source_ref": "fixture:jira/501"})
+        for row in pending:
+            self.assertFalse(any("draft_command" in r for r in reviews()))
+            self.apply("publication_decision", {"checkpoint": row["checkpoint"], "snapshot": row["snapshot"],
+                "reason": "同轮统一发布", "source_ref": "fixture:jira/501", "publication_id": key})
+        self.assertEqual([], reviews())
+
+    def test_collaboration_draft_preserves_first_result_and_missing_original_version(self):
+        from workflow import external_sync
+        self.plan()
+        self.select()
+        self.execute(execution_id="initial", result="FAIL", kind="assertion")
+        self.execute()
+        with mock.patch("bootstrap.product_version.describe", side_effect=ValueError("unavailable")):
+            self.automatic_checkpoint()
+        rows = external_sync.actions(self.base, self.task)["sync_actions"]
+        body = next(r["draft_command"]["payload"]["body"] for r in rows if "draft_command" in r)
+        self.assertIn("AgenticOps 未知", body)
+        self.assertIn("业务验收另行核对", body)
+        self.assertIn("FAIL", body)
+        self.assertLess(body.index("fixture:report/initial"), body.index("fixture:report/run-1"))
+
+    def test_collaboration_keeps_mid_run_failure_and_distinguishes_repaired_revision(self):
+        plan = self.plan()
+        self.select()
+        self.execute(execution_id="initial")
+        self.execute(execution_id="failed", result="FAIL", kind="assertion")
+        self.execute(execution_id="rerun")
+        report = self.automatic_checkpoint()
+        body = next(r["draft_command"]["payload"]["body"] for r in report["sync_actions"] if "draft_command" in r)
+        self.assertLess(body.index("fixture:report/failed"), body.index("fixture:report/rerun"))
+
+        self.apply("item", {"plan": dict(plan, target_revision="b" * 40), "reason": "已修改候选"})
+        with self.assertRaisesRegex(ValueError, "首轮执行证据"):
+            self.automatic_checkpoint()
+        self.execute(execution_id="repaired")
+        report = self.automatic_checkpoint()
+        body = next(r["draft_command"]["payload"]["body"] for r in report["sync_actions"] if "draft_command" in r)
+        old, current = body.split("首轮验证与 Draft PR")
+        self.assertIn("a" * 40, old)
+        self.assertIn("FAIL", old)
+        self.assertIn("fixture:report/failed", old)
+        self.assertNotIn("FAIL", current)
+        self.assertNotIn("fixture:report/rerun", current)
+        self.assertIn("b" * 40, current)
+        self.assertIn("fixture:report/repaired", current)
+
+    def test_collaboration_pause_preserves_failure_without_confirming_or_republishing_it(self):
+        self.plan()
+        self.select()
+        report = self.execute(execution_id="failed", result="FAIL", kind="environment")
+        row, = [r for r in report["sync_actions"] if "draft_command" in r]
+        self.assertEqual([], row["included_checkpoints"])
+        self.assertFalse(report["checkpoints"]["q3-draft"]["reviewed"])
+        payload = row["draft_command"]["payload"]
+        self.assertIn("FAIL（environment）", payload["body"])
+        self.assertNotIn("PASS", payload["body"])
+        key = payload["id"]
+        draft = self.apply("draft", payload)["publications"][key]
+        self.apply("confirm", {"id": key, "digest": draft["digest"], "proof": proof()})
+        prepared = self.apply("prepare_write", {"id": key, "digest": draft["digest"]})
+        operation = prepared["publications"][key]["operation_id"]
+        waiting = self.apply("receipt", {"id": key, "operation_id": operation, "result": "unknown"})
+        self.assertFalse(any("draft_command" in r for r in waiting["sync_actions"]))
+        verified = self.apply("readback", {"id": key, "operation_id": operation, "site": draft["site"],
+            "issue_key": "TAP-123", "comment_id": "502", "body": draft["body"], "source_ref": "fixture:jira/502"})
+        self.assertFalse(any("draft_command" in r for r in verified["sync_actions"]))
+        self.assertFalse(verified["checkpoints"]["q3-draft"]["reviewed"])
+        self.execute()
+        latest = self.automatic_checkpoint()
+        body = next(r["draft_command"]["payload"]["body"] for r in latest["sync_actions"] if "draft_command" in r)
+        self.assertNotIn("fixture:report/failed", body)
+        self.assertIn("fixture:report/run-1", body)
+
     def test_stage_summary_omits_complex_plan_but_keeps_current_results_and_risks(self):
         from workflow.quality_write import jira_field_body
         self.feature_profile()

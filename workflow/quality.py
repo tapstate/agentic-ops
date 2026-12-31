@@ -940,6 +940,18 @@ def validate_command(command):
             raise ValueError("$.payload.execution.nonexecution_reason：NOT_RUN 必须说明未执行原因；failure_kind 保持 none")
 
 
+def recording_version(base):
+    """仅记录实际可核实的本阶段版本，不能用首接管版本代替。"""
+    from bootstrap import product_version
+    try:
+        version = product_version.describe(project_rules.product_root_from_station(base))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if version and not project_rules.scan_sensitive(project_rules.load_admission(station=base), version):
+        return version
+    return None
+
+
 def apply(base, issue, run_id, revision, command):
     validate_command(command)
     with task_store.task_run_lock(base, issue, ownership=command['action'] not in ('receipt', 'readback')):
@@ -1028,6 +1040,15 @@ def apply(base, issue, run_id, revision, command):
             verification.verify_artifacts(command["payload"])
         event = {"at": received_at.isoformat(), "command": copy.deepcopy(command),
                  "rules": rules, "context": event_context}
+        # 仅随协作节点的历史输入留存登记时的版本，不改任务 facts、初始接管标记或确认。
+        # v2 起只把声明的项目事实纳入检查点摘要，老读者也可按原规则回放。
+        version_key = "agenticops_recording_version"
+        if (action in ("checkpoint", "auto_checkpoint", "jira_status")
+                and rules.get("publication_mode") == "collaboration"
+                and rules.get("contract_revision", 1) >= 2
+                and version_key not in rules["intake_fact_keys"] + rules.get("plan_fact_keys", [])):
+            if version := recording_version(base):
+                event_context["facts"] = dict(ctx["facts"], **{version_key: version})
         scanned = copy.deepcopy(event)
         if command["action"] == "verification":
             # 已核验的本地 Jar 路径是私有恢复元数据，不进入 Jira 摘要。
