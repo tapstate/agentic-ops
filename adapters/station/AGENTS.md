@@ -11,6 +11,10 @@
 - 活动授权与证据：`.agenticops/authorization.json`、`.agenticops/evidence/`
 - 持久配置：`config/`；独立源码：`source/<owner>/<repo>/`；唯一运行现场：`runtime/`；正式归档：Product Root 的 `.archive/<run-id>/`
 
+项目导航入口为 `"__AGENTIC_OPS_HOME__/agenticops" project open --project __AGENTIC_OPS_PROJECT__`。首次向研发展示完整路径并取得明确确认，再生成或绑定。原工位可独立继续，升级不等于确认创建项目目录。若启动环境提供 `AGENTICOPS_REQUESTED_ISSUE`，它只定位本会话的目标票。先核对工位、原运行、未结操作和 Jira 归属，按研发请求继续，不据此授予实施权限。收到另一票时仅给出单独会话的接续入口，不带入当前票的授权与证据。
+
+由项目会话委托时，先向来源会话回报工位身份、票号、安装版本、已有运行及未结事项，核实本票委托、候选和交接后再继续。方案、进度、需要研发决定的事项与验收证据回到来源会话，不复制执行身份、凭据或敏感原文。
+
 受管写入前先按 `__AGENTIC_OPS_HOME__/docs/architecture/single-task-station.md` 的“执行接管（当前源码）”使用本会话标识；只读查看原占用，有冲突先协调交接。正常启动已提供标识，手动平台为当前会话生成一次并复用，禁止借用其它会话标识。
 
 当前 Project Profile、准入及 Skill 位于：

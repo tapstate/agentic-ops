@@ -1,5 +1,7 @@
 # AgenticOps 文档总纲
 
+研发从[安装与首次使用](usage-guide.md)开始。已有项目可直接查看[如何处理任务](usage/project-entry.md)，需要查命令或排障时打开[使用索引](usage/README.md)。
+
 共享 [ao-dbforge](../skills/shared/ao-dbforge/SKILL.md) 维护下载式 CLI、用户级 token 配置、租约与原生 IT 接入的使用边界；TapData 的环境技能负责预置发行包与当前任务 Docker 制品选择，接管入口负责新任务前更新已安装工具，测试技能负责显式环境选择及真实报告核验。它不引用 DBForge 源码、不创建第二套任务状态，也不改变现有质量验收合同。
 
 功能执行分工、异常接续及逻辑闭环验收唯一见[确定性执行与 AI 接续原则](maintenance-guide.md#确定性执行与-ai-接续原则)；数据分类由数据生命周期规范维护，反馈授权与提交由问题反馈流程维护。此开发规范不新增运行层，也不表示现役功能已满足全部目标。
@@ -34,7 +36,7 @@ TapData 工位 Docker 开发环境以统一运行配置、多份命名环境和�
 
 流程授权与提示词边界由[任务授权指引](usage/task-authorization.md)维护来源同步、方案决定复用和退出后独立分支/PR 处置的操作说明；[Skill 维护规范](skill-maintenance.md)负责按需加载与能力缺失的接力原则。通用工位模板只导航当前 Project 的规则，项目 Skill 消费配置与已核验结果，不重复维护项目分支值或增加确认步骤；实际状态和授权判定仍由现役 Workflow、Policy 与工位合同负责。
 
-TapData 正在进行的任务由研发选择恢复已有 run 或建立新 run；项目准入配置与操作步骤由 [TapData 任务技能](../projects/tapdata/skills/tapdata-task/SKILL.md#接管与恢复)维护，复用既有归档清理和分支续办机制，不复制旧授权或验收结论。
+TapData 正在进行的任务由研发选择恢复已有 run 或建立新 run；项目准入配置与操作步骤由 [TapData 任务技能](../projects/tapdata/skills/tapdata-task/references/takeover.md#接管与恢复)维护，复用既有归档清理和分支续办机制，不复制旧授权或验收结论。
 
 TapData 代码变更以 CI 集成测试为主要验证路径，Jira 关联 Test 检查继续保留，用例是否在当前会话开发由用户决定。CI 集成测试优化复用现有质量链：[质量检查与证据](usage/quality-checkpoints.md)维护方案与报告的字段、缺口确认及兼容边界；[TapData 集成测试](../projects/tapdata/skills/tapdata-ci-test/SKILL.md)和[构建测试指引](../projects/tapdata/runbooks/build-test-and-local-run.md)负责应用 Wiki 分级、用例开发执行和报告分析。测试级别定义仅从中央 Wiki 获取，本文不维护副本；真实业务验收与产品回归分别记录。
 
@@ -59,7 +61,7 @@ PR 正文传输完整性属于质量证据主题：[扩展使用总纲](usage/RE
 
 源码工作目录指纹由[工位合同](architecture/single-task-station.md)定义质量证据、扩仓和中断恢复共用的字节边界、禁用 Git textconv 的源码核验要求及 epoch；[更新与回退](usage/update-and-rollback.md)负责当前版本切换操作。
 
-项目规则入口的显式项目选择及配置化准入文档生成由[维护指引](maintenance-guide.md)说明；[首次使用指引](usage-guide.md#2-创建项目工位)负责首次初始化必填项目、既有绑定复用和跨项目重建的操作边界。无工位调用必须指定项目，工位运行从已有绑定读取，避免通用入口隐式选用业务规则。
+项目规则入口的显式项目选择及配置化准入文档生成由[维护指引](maintenance-guide.md)说明；[手动创建工位](usage/station-materials.md#手动创建和启动工位)说明项目选择、复用与跨项目重建。无工位调用必须指定项目，工位运行从已有绑定读取，避免通用入口隐式选用业务规则。
 
 功能开发准入由[质量检查与证据](usage/quality-checkpoints.md#功能方案完整性与一次决策包)说明 Q2 聚合检查、环境依赖阶段及 Jira 同阶段采集，[TapData 构建运行指引](../projects/tapdata/runbooks/build-test-and-local-run.md#方案阶段环境预检)负责环境输入、加载验证和不猜测配置的操作依据。计划声明与实际执行证据分开，不新增环境台账或审批。
 
@@ -84,7 +86,7 @@ TapData 集成测试协作由 [tapdata-ci-test](../projects/tapdata/skills/tapda
 
 当前任务的读写校验由[工位合同](architecture/single-task-station.md)说明：定义当前校验和目标采用边界；Gate 上下文复用只读状态入口，不另维护宽松格式。
 
-新任务前的版本检查与兼容自动更新以[更新与回退](usage/update-and-rollback.md#新任务前检查与更新目标设计)维护操作选择，[工程架构](architecture/agenticops-v1-architecture.md#产品调用与版本切换互斥目标设计)维护多工位调用互斥，[PROD-001](user-stories/v1/prod-001-install-and-connect-agent.md#新任务前更新目标验收)维护可复用验收。入口已接入产品租约和新任务前检查；旧安装不自动获得此能力，真实平台会话生效须独立验收。
+[启动与任务恢复时的更新选择](usage/update-and-rollback.md#启动与任务恢复时的更新选择)说明如何确认或暂缓更新，[工程架构](architecture/agenticops-v1-architecture.md#产品调用与版本切换互斥目标设计)维护多工位调用互斥，[PROD-001](user-stories/v1/prod-001-install-and-connect-agent.md#新任务前更新目标验收)维护可复用验收。入口已接入产品租约和新任务前检查；旧安装不自动获得此能力，真实平台会话生效须独立验收。
 
 本文是现役人读文档的结构入口。新建或调整文档时，先在本页或对应主题的子级总纲明确目标、范围、层级、职责和导航关系；再细化正文。仅当文档过长，或稳定内容被多个页面复用时，才拆分子文档。
 
@@ -111,7 +113,7 @@ CI 用例开发与质量核对继续由上述 TapData 构建指引承载：从�
 | 主题 | 总纲与权威文档 | 适用内容 |
 |---|---|---|
 | 产品定位与架构 | [项目目标](strategy/project-goals.md)、[v1 工程架构](architecture/agenticops-v1-architecture.md)、[术语表](glossary.md) | 产品边界、分层、稳定术语、流程检查点与 Agent 原生权限责任及迁移准绳 |
-| 使用与维护 | [首次使用指引](usage-guide.md)、[必需 MCP 配置](usage/mcp-setup.md)、[Agent引导安装指引](usage/agent-guided-install.md)、[任务授权指引](usage/task-authorization.md)、[扩展使用索引](usage/README.md)、[维护指引](maintenance-guide.md)、[Skill 维护规范](skill-maintenance.md) | 首次安装到接管任务、Claude Code/Codex 的必需 Jira MCP 接线、GitHub 工具的自主选择边界、由 AI Agent 在空工位完成安装与初始化、脚本加载任务、准入、受控基线与实施授权、独立源码准备与持久材料复用、更新和回退、项目工位根 `./agenticops` 薄入口、受控仓库准备、当前工位会话中的任务执行上下文、任务恢复与精确清理、Skill 分类与发现接线、证据标签，以及日常运行和维护 |
+| 使用与维护 | [首次使用指引](usage-guide.md)、[必需 MCP 配置](usage/mcp-setup.md)、[Agent 安装步骤](usage/agent-guided-install.md)、[任务授权指引](usage/task-authorization.md)、[扩展使用索引](usage/README.md)、[维护指引](maintenance-guide.md)、[Skill 维护规范](skill-maintenance.md) | 首次安装到接管任务、Claude Code/Codex 的必需 Jira MCP 接线、GitHub 工具的自主选择边界、委托 Agent 初始化项目和按需准备工位、脚本加载任务、准入、受控基线与实施授权、独立源码准备与持久材料复用、更新和回退、项目工位根 `./agenticops` 薄入口、受控仓库准备、当前工位会话中的任务执行上下文、任务恢复与精确清理、Skill 分类与发现接线、证据标签，以及日常运行和维护 |
 | 安全与验证 | [权限与安全边界](security/permissions.md)、[Git SSH 授权指引](security/git-ssh-access.md)、[Claude 端到端验证](testing/e2e-claude.md)、[Codex 端到端验证](testing/e2e-codex.md) | 凭证、以工位为单位的 Agent 文件系统授权、Workflow 检查点与原生 Git/GitHub 写操作边界、访问诊断和端到端验收；[维护验证](maintenance-guide.md#5-验证)负责源码规则测试、真实交互测试与固定验收的分工 |
 | 产品合同 | [v1 用户故事总纲](user-stories/v1/README.md) | 稳定的产品能力、保护行为和验收证据 |
 
@@ -124,7 +126,9 @@ CI 用例开发与质量核对继续由上述 TapData 构建指引承载：从�
 旧版 AgenticOps 的设计、合同和操作说明以 Git Tag `v0.7` 为准，不在 v1 现役文档树保留重复版本。
 安装目录包含本树的人读文档，供项目 Skill 和 Runbook 的相对链接直接读取；安装、更新与回退共享文档范围，不复制文档到工位。缺失资源补齐的操作由[更新与回退](usage/update-and-rollback.md)维护，维护工具仍不进入安装目录。
 
-首次安装引导以 [Git SSH 安装](usage/git-ssh-install.md)为命令与默认参数的唯一使用说明；[首次使用指引](usage-guide.md)负责安装到首个任务的主路径，[Agent 引导安装](usage/agent-guided-install.md)负责委托边界，[gh 一键安装](usage/gh-one-click-install.md)只负责另一种安装脚本获取方式。安装步骤统一交给 Bootstrap，文档不再手工写安装状态。
+[首次使用指引](usage-guide.md)提供可复制的安装请求、终端命令、安装目录会话和首个任务示例。[Agent 安装步骤](usage/agent-guided-install.md)负责从当前目录安装、确认路径和回读结果。来源和自定义选项见 [Git SSH 安装](usage/git-ssh-install.md)，使用 GitHub CLI 获取脚本见 [用 gh 安装](usage/gh-one-click-install.md)。
+
+[统一项目入口](usage/project-entry.md)负责同项目多会话、旧工位接入和交接。[工位源码与材料](usage/station-materials.md)负责手动建工位和管理源码。各目录职责见[工程架构](architecture/agenticops-v1-architecture.md#4-安装目录与工位)。
 
 空闲工位连接外部 TM 的 FE 部署目标设计由[开发环境指引](../projects/tapdata/runbooks/test-environment.md#空闲工位连接外部-tm-的目标设计)统一维护，覆盖源码准备、Launcher 协议、完整装配、组件验收及退出后接管边界。环境入口支持外部模式和空闲源码准备，不改变下述现有工位合同；实现与真实环境验收分别记录在 Jira。
 

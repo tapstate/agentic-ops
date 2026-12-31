@@ -76,7 +76,13 @@ ao_stage="下载产品（分支=${branch}）"
 printf '[AgenticOps][安装][进行] %s\n' "$ao_stage" >&2
 # 部分克隆依赖显式材料准备：安装检出会下载当前文件，后续 update 先补对象再本地核验。
 # 不得在通用 Git 核验中取消 GIT_NO_LAZY_FETCH 来补偿安装生命周期的准备缺项。
-git clone --quiet --filter=blob:none --no-checkout --branch "$branch" --single-branch \
+# 环境禁止隐式补对象时，下载该产品分支的完整对象，保留历史用于更新与回退。
+filter=--filter=blob:none
+case "${GIT_NO_LAZY_FETCH:-0}" in
+  0|false|no|off) ;;
+  *) filter="" ;;
+esac
+git clone --quiet ${filter:+"$filter"} --no-checkout --branch "$branch" --single-branch \
   "$repository" "$install_root"
 ao_stage="检出产品文件"
 printf '[AgenticOps][安装][进行] %s\n' "$ao_stage" >&2
@@ -112,4 +118,12 @@ printf '  安装目录：%s\n' "$install_root"
 printf '  安装通道：%s\n' "$branch"
 printf '  产品提交：%s\n' "$current_ref"
 printf '  源码池：%s\n' "$source_pool"
-printf '  下一步：%q station init --station <项目工位> --project <项目ID>\n' "$install_root/agenticops"
+printf '  下一步：用 Agent 打开上面的安装目录，说“帮我初始化并打开项目”。\n'
+printf '  确认位置后，在项目目录按问题新建会话，无需先选工位。\n'
+for profile in "$install_root"/projects/*/profile.json; do
+  [ -f "$profile" ] || continue
+  project_dir="${profile%/*}"
+  project="${project_dir##*/}"
+  [[ "$project" =~ ^[a-z][a-z0-9-]*$ ]] || continue
+  printf '  也可在终端打开 %s：%q project open --project %s\n' "$project" "$install_root/agenticops" "$project"
+done

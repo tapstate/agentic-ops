@@ -84,18 +84,19 @@ test -f "$install_root/gate/runner.py" || {
 lifecycle_acquire_lock "$install_root" "station-init:$station"
 
 # 在登记前只读确认项目，仍保持登记先于生成以支持失败恢复。
+source_pool_arguments=()
+if [ -n "$source_pool" ]; then
+  source_pool_arguments=(--source-pool "$source_pool")
+fi
 project="$(python3 "$install_root/bootstrap/render.py" \
   --install-home "$install_root" --station "$station" --resolve-project \
-  ${project_arguments[@]+"${project_arguments[@]}"})"
+  ${project_arguments[@]+"${project_arguments[@]}"} \
+  ${source_pool_arguments[@]+"${source_pool_arguments[@]}"})"
 
 agent_arguments=()
 for agent_id in ${agents[@]+"${agents[@]}"}; do
   agent_arguments+=(--agent "$agent_id")
 done
-source_pool_arguments=()
-if [ -n "$source_pool" ]; then
-  source_pool_arguments=(--source-pool "$source_pool")
-fi
 ao_stage="登记工位"
 printf '[AgenticOps][初始化][进行] %s\n' "$ao_stage" >&2
 python3 "$install_root/bootstrap/station_registry.py" \
@@ -125,4 +126,5 @@ print("  Agent：%s" % agents)
 print("  产品提交：%s" % product_ref)
 PYTHON
 printf '  下一步：cd %q && ./agenticops station doctor\n' "$station"
+printf '  项目入口（首次需确认路径）：%q project open --project %q\n' "$install_root/agenticops" "$project"
 printf '  提示：首次使用 Jira 时由 Agent 引导配置 Atlassian 插件。\n'

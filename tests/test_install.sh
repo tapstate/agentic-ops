@@ -86,7 +86,8 @@ printf '%s' 'fixture-local-only' > "$maintainer_root/.git/info/exclude"
 PATH="$setup_bin:$PATH" "$maintainer_root/agenticops" setup >/dev/null
 git -C "$maintainer_root" check-ignore --no-index fixture-local-only >/dev/null
 "$maintainer_root/agenticops" --help | grep -F '安装目录：默认 ~/.agentic-ops' >/dev/null
-"$maintainer_root/agenticops" --help | grep -F '工位：项目工作目录' >/dev/null
+"$maintainer_root/agenticops" --help | grep -F '项目目录：project open 确认位置，每个问题开独立会话' >/dev/null
+"$maintainer_root/agenticops" --help | grep -F '工位：按票自动选择和准备独立工作目录' >/dev/null
 test "$(git -C "$maintainer_root" branch --show-current)" = develop
 clean_version="$(python3 "$maintainer_root/bootstrap/product_version.py" --product-root "$maintainer_root")"
 test "$(cd "$test_root" && "$maintainer_root/agenticops" version)" = "$clean_version"
@@ -268,6 +269,9 @@ printf '%s\n' 'exit 99' > "$installer_cwd/lifecycle-common.sh"
 ) > "$test_root/install.out" 2> "$test_root/install.err"
 
 test "$(grep -Fc '[AgenticOps][安装][完成]' "$test_root/install.out")" -eq 1
+grep -F 'project open --project tapdata' "$test_root/install.out" >/dev/null
+grep -F '用 Agent 打开上面的安装目录' "$test_root/install.out" >/dev/null
+grep -F '无需先选工位' "$test_root/install.out" >/dev/null
 grep -F '[AgenticOps][安装][进行] 下载产品' "$test_root/install.err" >/dev/null
 if grep -E 'Cloning into|Already on|up to date|\[进行\]' "$test_root/install.out"; then
   printf '安装摘要混入底层进度\n' >&2
@@ -948,6 +952,13 @@ mkdir "$event_directory_station/.agenticops/events.jsonl"
 test ! -e "$event_directory_station/.agenticops/station.json"
 test -d "$event_directory_station/.agenticops/events.jsonl"
 
+# 初始化失败也会保留登记以便恢复。此处刻意制造的冲突在明确核实前必须阻止新票分派。
+"$install_root/agenticops" project status --project tapdata --issue TAP-123 --json |
+  python3 -c 'import json, sys
+data = json.load(sys.stdin)
+assert data["status"] == "unverified" and data["station"] is None, data
+assert any(row["station"].endswith("/collision-station") for row in data["problems"]), data'
+
 missing_station="$test_root/missing-station"
 "$install_root/agenticops" station init --project tapdata --station "$missing_station" --agent codex >/dev/null
 rm -rf "$missing_station"
@@ -957,6 +968,14 @@ if "$install_root/agenticops" station list | grep -F -- "$missing_station" >/dev
   printf '缺失工位 prune 后仍保留在登记清单\n' >&2
   exit 1
 fi
+
+# 本隔离安装里已逐一核实的无效登记经过上述显式注销，人工文件仍保留。
+grep -Fx 'project owned' "$test_root/collision-station/AGENTS.md" >/dev/null
+"$install_root/agenticops" project status --project tapdata --issue TAP-123 --json |
+  python3 -c 'import json, sys
+data = json.load(sys.stdin)
+assert not data["problems"], data["problems"]
+assert data["status"] == "available" and data["station"], data'
 
 # 新版空闲工位清理与重建、材料保留、并发和路径替换回归。
 python3 "$repo_root/tests/test_station_bootstrap.py" --product-root "$install_root"

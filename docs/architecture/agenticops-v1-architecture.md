@@ -69,7 +69,7 @@ Workflow 内，`task.py` 保留命令参数与阶段编排；`task_checks.py` �
 
 ## 4. 安装目录与工位
 
-用户只需使用安装目录和工位。安装目录默认是 `~/.agentic-ops`，通过 `agenticops` 提供生命周期和工位接线；产品源码目录只服务产品维护，不构成用户工作模型，也不能通过公开入口绑定为业务工位 Product Root。候选接管验证使用隔离安装快照。
+研发从安装目录配置环境、打开项目，在统一项目入口按问题开会话，也可直接从业务工位工作。项目入口可复用工位或通过原初始化入口按需准备独立工位。Adapter 声明如何使用宿主原生能力并回传结果，无法验证隔离时引导打开实际工位。安装目录默认是 `~/.agentic-ops`，通过 `agenticops` 提供生命周期和工位接线；产品源码目录只服务产品维护，不构成用户工作模型，也不能通过公开入口绑定为业务工位 Product Root。候选接管验证使用隔离安装快照。
 
 - 安装目录的 `update` 只跟随安装时记录的分支，且要求 HEAD 与本地安装记录严格一致；
 - 安装目录可再生或瞬态的非 Git 本地状态进入 `.local/`；正式任务档案独立进入 `.archive/`；
@@ -79,6 +79,8 @@ Workflow 内，`task.py` 保留命令参数与阶段编排；`task_checks.py` �
 `.local/` 是本机可删除、不可提交的产品运行区，不是规则或业务事实源。除生命周期配置外，它保存由本安装目录成功初始化过的工位登记；登记用于明确共享安装影响范围；旧模式跨 epoch 另要求全部解绑，不发现、不扫描、更不自动修改业务目录。首次安装或 setup 创建空登记；跨 epoch 时登记缺失、损坏或无法读取均停止切换。`.archive/` 保存按 run 独立发布的正式档案，不得作为 `.local/` 一并清理。生命周期操作使用 `.local/lifecycle.lock/` 串行 update、rollback 与工位绑定变更。普通生成接线由下一次 `start` 刷新，也可通过 `doctor` 和 `repair` 检查、修复。检测到托管 Hook 退役时，start 和普通 repair 保留现场并报告迁移范围；用户明确选择 `repair --accept-checkpoint-migration` 后，先校验全部旧 Hook 的归属哈希，再移除并刷新。此选择不是持久门禁开关，不会改写 task/run 或授权记录。
 
 安装目录配置的源码池是下载缓存：`repositories/<owner>/<repo>.git` 是 bare 仓库；`shared-repositories/<owner>/<repo>` 是与缓存对象独立的完整共享参考仓库，由 `bootstrap/shared-repositories.json` 登记、Project Profile 引用。Bootstrap 的通用 ensure/update/status 负责准备、快进更新和本地核验；Workflow 在新接管预检通过后、创建 run 之前按 Project Profile 的 `wiki_update_before_takeover` 配置复用该能力。TapData 启用新接管前自动准备并更新 Wiki，原 run 和在途操作恢复跳过；初始化和查询不自动刷新。更新失败明确提示，仅暂停依赖 Wiki 的工作，不增加任务门禁。共享参考仓不进入工位任务基线、状态或 epoch，不随 station purge 清理，不承担业务事实源职责。使用边界见[工位源码与材料](../usage/station-materials.md)。
+
+每套安装按项目在 `.local/project-entries/<project>.json` 记住研发确认的目录。独立目录内的 `.agenticops-project.json` 记录绑定、接线版本和生成物摘要。Bootstrap 负责预览、确认、生成和回读。该目录只引用产品规则与技能，不含工位链接、统一可写源码、共享当前任务或会话权限。已有工位始终从原登记读取。交互启动按能力进入项目概览或独立工位，业务归属由 [Workflow](single-task-station.md#执行接管当前源码) 复核。
 
 ## 5. 单任务工位
 

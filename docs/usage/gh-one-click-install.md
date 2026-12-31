@@ -1,30 +1,17 @@
-# gh 一键安装
+# 用 GitHub CLI 安装
 
-本方案面向已安装 GitHub CLI 的使用者。需要 Git、Python 3.12.x，并且登录账号能读取 `tapstate/agentic-ops`。
+`gh` 只负责获取安装脚本，下载产品仍需 [Git SSH 读取权限](../security/git-ssh-access.md)。已有安装请看[更新与回退](update-and-rollback.md)。未安装 `gh` 可直接用[终端安装](../usage-guide.md#终端安装)。
 
-先检查登录：
-
-```sh
-gh auth status -h github.com
-```
-
-未登录时执行：
+准备 Git，运行 `gh auth status -h github.com`。如未登录，执行以下命令。
 
 ```sh
 gh auth login --hostname github.com --git-protocol ssh --skip-ssh-key --scopes repo
 ```
 
-登录后执行默认安装；不要附加选项：
+从任意目录执行一行，获取 `main` 上的安装脚本并运行。
 
 ```sh
-(
-  set -euo pipefail
-  bootstrap="$(gh api -H 'Accept: application/vnd.github.raw' \
-    '/repos/tapstate/agentic-ops/contents/bootstrap/install.sh?ref=main')"
-  printf '%s\n' "$bootstrap" | bash
-)
+(s=$(gh api -H 'Accept: application/vnd.github.raw' 'repos/tapstate/agentic-ops/contents/bootstrap/install.sh?ref=main') && test -n "$s" && bash -c "$s")
 ```
 
-它从受信的 `main` 分支安装到 `~/.agentic-ops`，完整工程在任务接管时于工位 source 中准备。接管任务时会按项目仓库目录受控下载缺失仓库。安装目录已存在时不会覆盖，请使用[更新与回退](update-and-rollback.md)。
-
-`gh api` 被拒绝时，检查账号是否有仓库读取权限及 `repo` scope；没有 `gh` 时使用[Git SSH 安装](git-ssh-install.md)。Git SSH 的配置、验证和撤销见[Git SSH 授权指引](../security/git-ssh-access.md)。
+成功后打开[安装目录](../usage-guide.md#安装目录会话)。若 `gh api` 被拒绝，检查当前账号的仓库读取权限和 `repo` 授权。

@@ -1,6 +1,28 @@
 # 工位源码与持久材料
 
-本文现役命令继续按当前实现使用。[任务生命周期目标合同](../architecture/single-task-station.md#任务生命周期目标合同)定义完整目标；持久归档与[执行接管](../architecture/single-task-station.md#执行接管当前源码)已进入当前源码，两个清理范围也已进入当前源码；旧安装是否具备这些能力须核实实际版本。源码保留仍按工位合同区分当前实现；授权期限见[实施授权](task-authorization.md#实施授权)，旧安装不会因文档变化而更新。数据职责统一见[数据生命周期开发规范](../development-data-lifecycle.md)。
+从[项目会话](project-entry.md)处理任务时，Agent 会自动选工位。这里供需要指定工位路径、查看源码或管理材料时查阅。旧安装先核实[当前版本支持的操作](update-and-rollback.md#目标设计与当前实现)。
+
+## 手动创建和启动工位
+
+仅在需要自选位置时操作。示例在安装、项目目录、源码池和业务仓库之外新建独立工位。
+
+```sh
+~/.agentic-ops/agenticops station init --station "$HOME/agenticops-tapdata" --project tapdata
+~/.agentic-ops/agenticops station doctor --station "$HOME/agenticops-tapdata"
+```
+
+首次必须用 `--project` 指定安装中已有的项目。未指定 `--agent` 时接入全部可用 Agent。已有工位默认复用原绑定。`init` 和 `repair` 不能换项目。需要换项目时，按原版本[完成任务退出、核实材料并显式注销工位](task-authorization.md#清理与退出)后再初始化。
+
+检查通过后，在交互终端启动 Codex。使用 Claude Code 时把最后的 `codex` 换成 `claude`。
+
+```sh
+cd "$HOME/agenticops-tapdata"
+./agenticops station start codex
+```
+
+- 在工位内，单工位命令默认使用当前路径，可用 `--station` 指定目标。批量操作须显式指定 `--all`。
+- `station start --help` 不访问工位。自动化启动须显式传入 `--non-interactive` 和对应 Agent 支持的非交互参数。
+- 首次初始化从全局 Git `user.name` 读取可用于分支的 `git_name`。缺失时按[身份配置说明](project-entry.md#首次需要配置时)补齐。新工位不生成通用 Hook。旧 Hook 需[确认迁移](faq.md#提示旧-hook-或工位代际不兼容)。
 
 ## 查看工位基本信息
 

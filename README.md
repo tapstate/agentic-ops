@@ -1,15 +1,18 @@
 # AgenticOps
 
-AgenticOps 是公司级 Agentic 研发基础设施，为 Codex、Claude 及后续 Agent 提供统一的研发规则、流程检查点、任务恢复和证据边界。Agent 使用原生工具执行；AgenticOps 在 Workflow 状态变更入口核验条件，不自动拦截外部工具调用。Gate 保留标准判定及显式 API。
+用 Codex、Claude Code 等 Agent 处理研发任务。AgenticOps 记录任务进度、核对授权和质量证据，帮助不同会话接续工作。
 
-它不替代 Jira、Git、GitHub、CI 或人工审查：Jira 是任务事实源，Git 是代码事实源，GitHub PR/CI 是审查与检查事实源。项目工位只保存初始化信息，以及按任务隔离的本地运行、授权、恢复和门禁事件。
+## 研发快速开始
+
+打开一个空目录，新建会话，发送[这条安装请求](docs/usage-guide.md#1-安装)。确认路径后，日常在同一个项目里按问题开会话。Agent 会按需选择和准备工位。
+
+[终端一行安装](docs/usage-guide.md#终端安装) · [已有项目怎么用](docs/usage/project-entry.md) · [升级后接入原工位](docs/usage/update-and-rollback.md#升级后打开项目) · [使用索引](docs/usage/README.md)
 
 ## 解决的问题
 
-- 让不同 Agent 在同一套标准操作、授权和策略下执行研发任务，而不是各自维护流程规则。
-- 在 Workflow 推进前核验任务、仓库、分支、范围和授权；外部工具依靠平台原生权限与服务端保护。
-- 将项目差异与平台差异隔离，避免把某个项目或某种 Agent 的特例写入公共内核。
-- 保留可恢复的任务状态与验证证据；遇到事实不可信、权限不足或外部写入结果不明时失败关闭。
+- 按项目规则检查任务、仓库、分支和授权，保留可恢复的任务状态与验证证据。
+- 分开维护项目规则和客户端适配，平台原生权限与服务端保护继续生效。
+- 通过 Jira 核实任务，通过 Git 核实代码，通过 GitHub PR 和 CI 核实审查及检查结果。事实、权限或写入结果不明时暂停相关操作。
 
 ## 产品架构
 
@@ -29,22 +32,9 @@ Agent → Workflow 检查点 → Project / Policy / Gate 判定 → 状态与证
 
 完整的层级边界、产品根目录与工位模型见 [v1 工程架构](docs/architecture/agenticops-v1-architecture.md)。
 
-## 快速导航
+## 维护者
 
-### 维护者
-
-维护 AgenticOps 的产品、规则、适配和发布链路；在源码仓库的 `develop` 分支工作。
-
-- [维护指引](docs/maintenance-guide.md)
-- [项目目标](docs/strategy/project-goals.md)
-
-### 使用者
-
-在业务项目工位使用已发布的产品，初始化 Agent 并处理 Jira 任务。
-
-- [使用指引](docs/usage-guide.md)
-- [Agent引导安装指引](docs/usage/agent-guided-install.md)：从空工位启动 Agent，由它完成产品安装与项目初始化。
-- [任务授权指引](docs/usage/task-authorization.md)：脚本接管 Jira 任务并签发实施授权。
+在独立源码仓库的 `develop` 分支改进产品，参阅[维护指引](docs/maintenance-guide.md)和[项目目标](docs/strategy/project-goals.md)。
 
 ## 文档与合同
 
