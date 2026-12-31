@@ -184,10 +184,25 @@ class EntryTests(unittest.TestCase):
             (tools / exe).chmod(0o755)
         # 在临时检出内直接测试确认边界，测试机即使有系统 3.12 也不会跳过该分支。
         cmd = ['bash', str(self.seed / 'bootstrap/python-download.sh'), 'install', str(self.install)]
+        local = self.install / '.local'
+
+        def installation_state():
+            files = ('product.json', 'stations.json', 'venv/product/pyvenv.cfg')
+            return sorted(p.name for p in local.iterdir()), {name: (local / name).read_bytes() for name in files}
+
+        before = installation_state()
+
+        def assert_preserved():
+            self.assertEqual(before, installation_state())
+            for directory in (local, self.seed / '.local'):
+                self.assertFalse(os.path.lexists(directory / 'python'))
+                self.assertFalse(list(directory.glob('.python-install.*')))
+
         result = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('--confirm-python-download', result.stderr)
         self.assertFalse(marker.exists())
+        assert_preserved()
         master, slave = pty.openpty()
         try:
             os.write(master, b'n\n')
@@ -195,6 +210,7 @@ class EntryTests(unittest.TestCase):
             self.assertNotEqual(denied.returncode, 0)
             self.assertIn('已取消', denied.stderr)
             self.assertFalse(marker.exists())
+            assert_preserved()
         finally:
             os.close(slave)
             os.close(master)
@@ -203,8 +219,7 @@ class EntryTests(unittest.TestCase):
         self.assertIn('SHA-256 校验失败', rejected.stderr)
         self.assertEqual(marker.read_text(), 'curl\n')
         self.assertFalse(tar.exists())
-        self.assertFalse((self.seed / '.local/python').exists())
-        self.assertFalse(list((self.seed / '.local').glob('.python-install.*')))
+        assert_preserved()
 
     def test_python_repair_requires_stop_and_preserves_station(self):
         from bootstrap import product_access
