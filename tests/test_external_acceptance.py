@@ -12,7 +12,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from workflow import acceptance_checklist, execution, jira_backfill, jira_merged, jira_status, jira_watermark, quality, station, station_context, task_store
-from station_fixture import initialize_station, ownership_snapshot, save_task
+from station_fixture import initialize_station, ownership_snapshot, save_task, tapdata_source
 
 ISSUE = 'TAP-90001'
 REPO = 'tapdata/tapdata-web'
@@ -75,7 +75,8 @@ class ExternalAcceptanceTests(unittest.TestCase):
         self.base = Path(tmp.name)
         path = self.base / '.agenticops'
         path.mkdir()
-        (path / 'station.json').write_text(json.dumps({'product_root': str(ROOT), 'project': 'tapdata'}))
+        self.product = tapdata_source(self.base)
+        (path / 'station.json').write_text(json.dumps({'product_root': str(self.product), 'project': 'tapdata'}))
         initialize_station(self.base)
         task_store.initialize_current(self.base)
 
@@ -661,6 +662,73 @@ class ExternalAcceptanceTests(unittest.TestCase):
         pr['checks']['jobs'][1].update(name='Nightly', conclusion='FAILURE')
         self.assertIn(TARGET + ':ci', jira_merged.plan(self.base, ISSUE, packet)['blockers'])
 
+    def test_external_defect_requires_product_delivery_without_restricting_other_tasks(self):
+        tests = 'tapdata/t-layer3-test'
+        packet = json.loads(json.dumps(self.merged_packet()).replace(REPO, tests))
+        acceptance = packet['acceptance']
+        report = self.check(acceptance)
+        acceptance['scope_confirmation'] = confirmation(report['scope_digest'])
+        acceptance['acceptance_confirmation'] = confirmation(report['acceptance_digest'])
+        self.confirm_release_impact(packet)
+        plan = jira_merged.plan(self.base, ISSUE, packet)
+        self.assertEqual(['primary_delivery'], plan['blockers'])
+        self.assertEqual(['customfield_10372'], plan['missing_fields'])
+        self.assertIsNone(plan['request'])
+        self.assertEqual([], plan['acceptance']['actions']['acceptance']['blocking'])
+        for kind in ('10008', '10010'):
+            other = json.loads(json.dumps(self.packet(kind)).replace(REPO, tests))
+            self.assertNotIn('primary_delivery', self.check(other)['actions']['delivery']['blocking'])
+
+    def test_product_and_test_delivery_requires_product_url_and_both_merges(self):
+        packet = self.merged_packet()
+        acceptance = packet['acceptance']
+        tests = json.loads(json.dumps(acceptance).replace(REPO, 'tapdata/t-layer3-test'))
+        target, = tests['scope']['delivery_targets']
+        acceptance['repositories'].extend(tests['repositories'])
+        acceptance['verification'].update(tests['verification'])
+        acceptance['scope']['verification_facts'].update(tests['scope']['verification_facts'])
+        acceptance['scope']['delivery_targets'].append(target)
+        for case, result in zip(tests['scope']['criteria'], tests['observations']):
+            case['id'] += '-test'
+            result['criterion_id'] = case['id']
+            acceptance['scope']['criteria'].append(case)
+            acceptance['observations'].append(result)
+        for name, reports in acceptance['verification'].items():
+            for report in reports.values():
+                report['dependency_revisions'] = {target if name == TARGET else TARGET: SHA}
+        for result in acceptance['observations']:
+            result['execution']['dependency_revisions'] = {TARGET if result['criterion_id'].endswith('-test') else target: SHA}
+        report = self.check(acceptance)
+        acceptance['scope_confirmation'] = confirmation(report['scope_digest'])
+        acceptance['acceptance_confirmation'] = confirmation(report['acceptance_digest'])
+        plan = self.approve_merge_plan(packet)
+        self.assertEqual({TARGET, target}, {r['target'] for r in plan['deliveries']})
+        test_pr = tests['repositories'][0]['pr']
+        fields = packet['snapshot']['issue']['fields']
+        fields['customfield_10372'] = test_pr['url']
+        self.assertIn('customfield_10372', jira_merged.plan(self.base, ISSUE, packet)['missing_fields'])
+        fields['customfield_10372'] = acceptance['repositories'][0]['pr']['url']
+        test_pr['state'] = 'OPEN'
+        self.assertIn(target + ':merge', jira_merged.plan(self.base, ISSUE, packet)['blockers'])
+
+    def test_inconsistent_trees_for_one_commit_never_reuse_head_reports(self):
+        packet = self.merged_packet()
+        row = packet['acceptance']['repositories'][0]
+        original = row['pr']
+        other = 'e' * 40
+        for change in ({'head_tree': other, 'merge_tree': other},
+                       {'merge_sha': SHA, 'merge_tree': other},
+                       {'merge_sha': SHA, 'head_tree': None, 'merge_tree': other}):
+            with self.subTest(change=change):
+                row['pr'] = dict(original, **change)
+                plan = jira_merged.plan(self.base, ISSUE, packet)
+                self.assertIn(TARGET + ':tree_conflict', plan['blockers'])
+                self.assertIsNone(plan['request'])
+                check = next(r for r in plan['acceptance']['checks'] if r['id'] == 'case:fixed-scenario')
+                self.assertEqual('UNKNOWN', check['status'])
+        row['pr'] = dict(original, merge_sha=SHA)
+        self.approve_merge_plan(packet)
+
     def test_merged_version_can_reuse_pr_ci_and_prove_actual_merged_behavior_locally(self):
         packet = self.merged_packet()
         acceptance = packet['acceptance']
@@ -810,6 +878,31 @@ class ExternalAcceptanceTests(unittest.TestCase):
         packet['snapshot']['issue']['fields']['customfield_10421'] = 'other owner'
         self.assertNotEqual(first['digest'], jira_backfill.plan(self.base, ISSUE, packet)['digest'])
 
+    def test_settled_backfill_requires_fresh_snapshot_even_for_a_different_field(self):
+        packet = self.assistance_packet()
+        del packet['assistance']
+        prepared = self.prepare(packet)
+        stale = copy.deepcopy(packet)
+        packet['snapshot']['issue']['fields'].update(prepared['native_request']['fields'], updated=time_ago())
+        receipt = jira_backfill.readback(self.base, ISSUE, packet)
+        self.assertEqual(dict(receipt, native_request=None), jira_backfill.prepare(self.base, ISSUE, stale))
+        stale['operation_id'] = 'op-second-backfill'
+        with self.assertRaisesRegex(ValueError, '刷新 Jira'):
+            jira_backfill.prepare(self.base, ISSUE, stale)
+        other = self.backfill_packet()
+        snapshot = stale['snapshot']
+        snapshot['field_metadata'].update(other['snapshot']['field_metadata'])
+        snapshot['issue']['fields'][FIELD] = None
+        stale.update(facts=other['facts'], values={})
+        plan = jira_backfill.plan(self.base, ISSUE, stale)
+        stale.update(plan_digest=plan['digest'], authorization=confirmation(plan['digest']))
+        with self.assertRaisesRegex(ValueError, '刷新 Jira'):
+            jira_backfill.prepare(self.base, ISSUE, stale)
+        snapshot['issue']['fields'].update(packet['snapshot']['issue']['fields'])
+        plan = jira_backfill.plan(self.base, ISSUE, stale)
+        stale.update(plan_digest=plan['digest'], authorization=confirmation(plan['digest']))
+        self.assertEqual({FIELD}, jira_backfill.prepare(self.base, ISSUE, stale)['native_request']['fields'].keys())
+
     def test_jira_backfill_while_current_run_waits_for_acceptance(self):
         task = {'issue_key': ISSUE, 'run_id': ISSUE + '-12345678', 'stage': 'pr_review',
                 'task_class': 'defect_fix', 'repositories': [],
@@ -831,6 +924,16 @@ class ExternalAcceptanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '未确认的 Jira 状态转换'):
                 self.prepare(packet)
         field = marker['marker_fields']['station']
+        del fields[field]
+        with self.assertRaises(jira_watermark.FieldReadError) as missing:
+            self.prepare(packet)
+        self.assertEqual('unreturned', missing.exception.observations[field]['state'])
+        packet['snapshot']['field_readbacks'] = [{'issue_key': ISSUE, 'field_id': field, 'http_status': 403,
+                                                  'source_ref': 'fixture:denied'}]
+        with self.assertRaises(jira_watermark.FieldReadError) as denied:
+            self.prepare(packet)
+        self.assertEqual('forbidden', denied.exception.observations[field]['state'])
+        del packet['snapshot']['field_readbacks']
         fields[field] = 'b' * 32
         with self.assertRaisesRegex(ValueError, '四项标记与当前 run 不符'):
             self.prepare(packet)
@@ -861,6 +964,302 @@ class ExternalAcceptanceTests(unittest.TestCase):
         packet['facts']['customer_acceptance'] = packet['facts']['customer_impact']
         with self.assertRaisesRegex(ValueError, '只可补录'):
             jira_backfill.plan(self.base, ISSUE, packet)
+
+    def assistance_packet(self):
+        snapshot = issue_snapshot(self.base, kind='10011')
+        snapshot['issue']['fields']['customfield_10372'] = None
+        snapshot['field_metadata'] = {'customfield_10372': {
+            'operations': ['set'], 'schema': {'type': 'string'}}}
+        return {'snapshot': snapshot, 'values': {'original_pr_url': {
+                    'value': 'https://github.com/tapdata/tapdata-web/pull/76', 'source_ref': 'fixture:PR-76'}},
+                'assistance': {'participation_ref': '研发核实 <变更> & 链接'}}
+
+    def test_story_structured_field_requires_spec_and_preserves_other_changes(self):
+        packet = self.backfill_packet()
+        url = self.assistance_packet()
+        packet.update(values=url['values'], assistance=url['assistance'])
+        snapshot = packet['snapshot']
+        snapshot['field_metadata'].update(url['snapshot']['field_metadata'])
+        snapshot['issue']['fields']['customfield_10372'] = None
+        plan = jira_backfill.plan(self.base, ISSUE, packet)
+        self.assertEqual('10010', plan['request']['issue_type_id'])
+        self.assertEqual(packet['values']['original_pr_url']['value'], plan['request']['fields']['customfield_10372'])
+        config, spec = jira_backfill.jira_collect.config(self.base, {'task_class': 'feature_change'})
+        del spec['fields']['original_pr_url']
+        with mock.patch.object(jira_backfill.jira_collect, 'config', return_value=(config, spec)):
+            partial = jira_backfill.plan(self.base, ISSUE, packet)
+        self.assertIn('original_pr_url', partial['unavailable'])
+        self.assertEqual({FIELD}, partial['request']['fields'].keys())
+        self.assertNotIn('fixture:PR-76', partial['assistance']['body'])
+
+    def test_duplicate_and_unreturned_values_never_authorize_overwriting(self):
+        for packet, key in ((self.assistance_packet(), 'customfield_10372'), (self.backfill_packet(), FIELD)):
+            with self.subTest(key=key):
+                fields = packet['snapshot']['issue']['fields']
+                current = fields[key]
+                mapped = {'id': key, 'value': '已有值'}
+                for container in ([mapped], {'name': mapped}):
+                    fields['customFields'] = container
+                    plan = jira_backfill.plan(self.base, ISSUE, packet)
+                    self.assertEqual({}, plan['request']['fields'])
+                    self.assertIn('冲突', str(plan['unavailable']))
+                del fields[key]
+                fields['customFields'] = [{'id': key}]
+                self.assertEqual('no_changes', self.prepare(packet)['status'])
+                fields[key] = {'id': key}
+                self.assertEqual('no_changes', self.prepare(packet)['status'])
+                fields['customFields'].append({'id': key, 'value': current})
+                self.assertIn(key, jira_backfill.plan(self.base, ISSUE, packet)['request']['fields'])
+                fields['customFields'].append(mapped)
+                self.assertEqual('no_changes', self.prepare(packet)['status'])
+
+    def test_conflicting_fields_cannot_complete_success_or_rejection(self):
+        packet = self.backfill_packet()
+        snapshot = packet['snapshot']
+        fields = snapshot['issue']['fields']
+        prepared = self.prepare(packet)
+        target = prepared['native_request']['fields'][FIELD]
+        fields['customFields'] = [{'id': FIELD, 'value': target}]
+        packet['result'] = 'not_written'
+        snapshot['operation_result'] = {'operation_id': packet['operation_id'], 'effect': 'not_written',
+                                        'source_ref': 'fixture:reject'}
+        with self.assertRaisesRegex(ValueError, '冲突'):
+            jira_backfill.readback(self.base, ISSUE, packet)
+        del packet['result'], snapshot['operation_result']
+        fields['customFields'][0]['value'] = fields[FIELD]
+        fields.update({FIELD: target, 'updated': time_ago()})
+        with self.assertRaisesRegex(ValueError, '冲突'):
+            jira_backfill.readback(self.base, ISSUE, packet)
+        del fields[FIELD]
+        fields['customFields'] = [{'id': FIELD}]
+        with self.assertRaisesRegex(ValueError, '保留原操作'):
+            jira_backfill.readback(self.base, ISSUE, packet)
+        self.assertIsNone(jira_backfill.prepare(self.base, ISSUE, packet)['native_request'])
+        fields['customFields'][0]['value'] = target
+        self.assertEqual('verified', jira_backfill.readback(self.base, ISSUE, packet)['status'])
+
+    def test_assistance_only_includes_new_sources_in_mixed_append(self):
+        packet = self.backfill_packet()
+        packet['facts'] = {'fix_details': packet['facts']['fix_details']}
+        fields = packet['snapshot']['issue']['fields']
+        fields.update(jira_backfill.plan(self.base, ISSUE, packet)['request']['fields'])
+        packet['facts']['fix_details'].append({'text': '新变更', 'source_ref': 'fixture:new'})
+        packet['assistance'] = self.assistance_packet()['assistance']
+        plan = jira_backfill.plan(self.base, ISSUE, packet)
+        self.assertIn('fixture:new', plan['assistance']['body'])
+        self.assertNotIn('fixture:pr', plan['assistance']['body'])
+
+    def test_assistance_requires_original_write_attribution_before_dispatch(self):
+        packet = self.assistance_packet()
+        prepared = self.prepare(packet)
+        snapshot = packet['snapshot']
+        fields = snapshot['issue']['fields']
+        fields.update(prepared['native_request']['fields'], updated=time_ago())
+        evidence = {'operation_id': packet['operation_id'], 'author_account_id': 'fixture-user',
+                    'effect': 'written', 'source_ref': 'fixture:change-history'}
+        for result, details in (('unknown', evidence), (None, None), ('written', dict(evidence, effect='not_written')),
+                                (None, dict(evidence, operation_id='op-other-90001')),
+                                (None, dict(evidence, author_account_id='other')), (None, dict(evidence, source_ref=''))):
+            snapshot['operation_result'] = details
+            with self.assertRaisesRegex(ValueError, '归属未核实'):
+                jira_backfill.readback(self.base, ISSUE, dict(packet, result=result))
+            self.assertIsNone(jira_backfill.prepare_comment(self.base, ISSUE, packet)['native_request'])
+            self.assertIsNone(jira_backfill.prepare(self.base, ISSUE, packet)['native_request'])
+        snapshot['operation_result'] = evidence
+        fields['customFields'] = [{'id': 'customfield_10372', 'value': None}]
+        with self.assertRaisesRegex(ValueError, '冲突'):
+            jira_backfill.readback(self.base, ISSUE, packet)
+        del fields['customFields']
+        result = jira_backfill.readback(self.base, ISSUE, dict(packet, result='written'))
+        self.assertEqual('ready', result['assistance_status'])
+        self.assertEqual(evidence['source_ref'], result['field_write_ref'])
+        snapshot['operation_result'] = dict(evidence, effect='not_written')
+        with self.assertRaisesRegex(ValueError, '归属未核实'):
+            jira_backfill.prepare_comment(self.base, ISSUE, packet)
+        del snapshot['operation_result']
+        fields['customFields'] = [{'id': 'customfield_10372', 'value': None}]
+        with self.assertRaisesRegex(ValueError, '冲突'):
+            jira_backfill.prepare_comment(self.base, ISSUE, packet)
+
+    def assisted_fields(self, packet):
+        prepared = self.prepare(packet)
+        self.assertEqual('waiting_fields', prepared['assistance_status'])
+        self.assertIsNone(jira_backfill.prepare_comment(self.base, ISSUE, packet)['native_request'])
+        snapshot = packet['snapshot']
+        snapshot['issue']['fields'].update(prepared['native_request']['fields'], updated=time_ago(3))
+        snapshot['source_ref'] = 'fixture:confirmed-fields'
+        snapshot['operation_result'] = {'operation_id': packet['operation_id'], 'effect': 'written',
+                                        'author_account_id': 'fixture-user', 'source_ref': 'fixture:edit-response'}
+        result = jira_backfill.readback(self.base, ISSUE, packet)
+        del snapshot['operation_result']
+        self.assertEqual(('intent', 'verified', 'ready'),
+                         (result['status'], result['field_status'], result['assistance_status']))
+        self.assertEqual('occupied', execution.status(self.base)['status'])
+        self.assertEqual(result, jira_backfill.readback(self.base, ISSUE, packet))
+        self.assertIsNone(jira_backfill.prepare(self.base, ISSUE, packet)['native_request'])
+        return result
+
+    def test_assistance_is_only_authorized_in_the_same_preview(self):
+        packet = self.assistance_packet()
+        old_plan = jira_backfill.plan(self.base, ISSUE, {'snapshot': packet['snapshot'], 'values': packet['values']})
+        plan = jira_backfill.plan(self.base, ISSUE, packet)
+        self.assertNotEqual(old_plan['digest'], plan['digest'])
+        self.assertIn('Original PR URL', plan['assistance']['body'])
+        self.assertIn('fixture:PR-76', plan['assistance']['body'])
+        packet.update(operation_id='op-assistance-1', plan_digest=old_plan['digest'],
+                      authorization=confirmation(old_plan['digest']))
+        with self.assertRaisesRegex(ValueError, '授权已变化'):
+            jira_backfill.prepare(self.base, ISSUE, packet)
+        self.assertFalse(jira_backfill.state_path(self.base).exists())
+        del packet['assistance']
+        self.prepare(packet)
+        with self.assertRaisesRegex(ValueError, '未授权'):
+            jira_backfill.prepare_comment(self.base, ISSUE, packet)
+
+    def test_assistance_unavailable_and_unchanged_fields_never_generate_claims(self):
+        packet = self.assistance_packet()
+        packet['facts'] = {'issue_analysis': [{'text': '未补齐', 'source_ref': 'fixture:unavailable'}]}
+        self.assertNotIn('fixture:unavailable', jira_backfill.plan(self.base, ISSUE, packet)['assistance']['body'])
+        packet['snapshot']['issue']['fields']['customfield_10372'] = packet['values']['original_pr_url']['value']
+        self.assertNotIn('assistance', jira_backfill.plan(self.base, ISSUE, packet))
+        self.assertEqual('no_changes', self.prepare(packet)['status'])
+        self.assertFalse(jira_backfill.state_path(self.base).exists())
+
+    def test_assistance_lost_response_handoff_and_guarded_rollback(self):
+        from bootstrap import station_compatibility
+        from workflow import station_cleanup
+        packet = self.assistance_packet()
+        self.assisted_fields(packet)
+        prepared = jira_backfill.prepare_comment(self.base, ISSUE, packet)
+        self.assertIn('&lt;变更&gt; &amp; 链接', prepared['native_request']['body'])
+        self.assertIsNone(jira_backfill.prepare_comment(self.base, ISSUE, packet)['native_request'])
+        with self.assertRaisesRegex(ValueError, 'backfill-comment-readback'):
+            jira_backfill.clear(self.base)
+        for scope in ('task', 'station'):
+            with self.assertRaisesRegex(ValueError, 'backfill-comment-readback'):
+                station_cleanup.plan(self.base, scope)
+        self.assertIsNone(task_store.read_task(self.base))
+        operation = jira_backfill.command(self.base, ISSUE, 'backfill-status', None)['operations'][0]
+        self.assertEqual('backfill-comment-readback', operation['next_step'])
+        self.assertNotIn('native_request', operation)
+        self.assertEqual('assisted_backfill', jira_backfill.load(self.base)['operations'][operation['operation_id']]['kind'])
+        def old_version():
+            def target_tree(args, **kwargs):
+                return mock.Mock(returncode=0, stdout='' if args[-1] == jira_backfill.ASSISTANCE_CONTRACT else args[-1])
+            with mock.patch.object(station_compatibility, 'load_station_registry', return_value=[str(self.base.resolve())]), \
+                    mock.patch.object(station_compatibility.subprocess, 'run', side_effect=target_tree):
+                station_compatibility.check_jira_backfill(self.product, 'old')
+        with self.assertRaisesRegex(ValueError, '先核实原补录字段和协助说明'):
+            old_version()
+        comment = {'id': '1234', 'author': {'accountId': 'fixture-user'},
+                   'body': prepared['native_request']['rest_body']['body']}
+        recovery = {'operation_id': operation['operation_id'], 'snapshot': packet['snapshot']}
+        snapshot = recovery['snapshot']
+        snapshot.update(source_ref='fixture:comment', comments=[comment])
+        with self.assertRaisesRegex(ValueError, '完整回读'):
+            jira_backfill.readback_comment(self.base, ISSUE, recovery)
+        snapshot['comments_complete'] = True
+        for rows in ([], [comment, dict(comment, id='1235')], [dict(comment, author={'accountId': 'wrong'})]):
+            snapshot['comments'] = rows
+            with self.assertRaisesRegex(ValueError, '唯一定位'):
+                jira_backfill.readback_comment(self.base, ISSUE, recovery)
+        snapshot['comments'] = [comment]
+        with mock.patch.dict(os.environ, {execution.SESSION_ENV: 'c' * 32}):
+            with self.assertRaisesRegex(ValueError, '已有执行接管者'):
+                jira_backfill.readback_comment(self.base, ISSUE, recovery)
+            execution.claim(self.base, '接替会话', execution.status(self.base)['control_digest'],
+                            'fixture:stopped', 'fixture:decision')
+            settled = jira_backfill.readback_comment(self.base, ISSUE, recovery)
+            self.assertEqual(('verified', 'fixture:confirmed-fields', 'fixture:comment'),
+                             (settled['status'], settled['field_readback_ref'], settled['comment_ref']))
+            self.assertEqual(settled, jira_backfill.readback_comment(self.base, ISSUE, recovery))
+            self.assertEqual('unclaimed', execution.status(self.base)['status'])
+        old_version()
+        self.assertEqual('backfill', jira_backfill.load(self.base)['operations'][operation['operation_id']]['kind'])
+        jira_backfill.clear(self.base)
+
+    def test_assistance_retains_created_id_and_checks_exact_author_and_content(self):
+        packet = self.assistance_packet()
+        self.assisted_fields(packet)
+        for prop, value in (('customfield_10372', 'different'), ('assignee', {'accountId': 'other'})):
+            stale = copy.deepcopy(packet)
+            stale['snapshot']['issue']['fields'][prop] = value
+            with self.assertRaises(ValueError):
+                jira_backfill.prepare_comment(self.base, ISSUE, stale)
+        request = jira_backfill.prepare_comment(self.base, ISSUE, packet)['native_request']
+        packet['result'] = 'created'
+        snapshot = packet['snapshot']
+        snapshot['comment'] = {'id': '567'}
+        self.assertEqual('created', jira_backfill.readback_comment(self.base, ISSUE, packet)['assistance_status'])
+        del packet['result']
+        snapshot['source_ref'] = 'fixture:comment-get'
+        comment = {'id': '567', 'author': {'accountId': 'fixture-user'}, 'body': request['body']}
+        for change in ({'id': '568'}, {'author': {'accountId': 'wrong'}},
+                       {'body': request['body'].replace('Original PR URL', 'changed')}):
+            snapshot['comment'] = {**comment, **change}
+            with self.assertRaises(ValueError):
+                jira_backfill.readback_comment(self.base, ISSUE, packet)
+        snapshot['comment'] = comment
+        self.assertEqual('verified', jira_backfill.readback_comment(self.base, ISSUE, packet)['assistance_status'])
+        self.assertIsNone(jira_backfill.prepare_comment(self.base, ISSUE, packet)['native_request'])
+
+    def test_assistance_requires_rejection_of_the_correct_write(self):
+        packet = self.assistance_packet()
+        result = self.assisted_fields(packet)
+        jira_backfill.prepare_comment(self.base, ISSUE, packet)
+        packet['result'] = 'not_written'
+        packet['snapshot']['operation_result'] = {'operation_id': packet['operation_id'],
+                                                'effect': 'not_written', 'source_ref': 'fixture:rejection'}
+        with self.assertRaisesRegex(ValueError, '明确未写入'):
+            jira_backfill.readback_comment(self.base, ISSUE, packet)
+        packet['snapshot']['operation_result']['operation_id'] = result['comment_operation_id']
+        settled = jira_backfill.readback_comment(self.base, ISSUE, packet)
+        self.assertEqual(('partial', 'verified', 'not_written'),
+                         (settled['status'], settled['field_status'], settled['assistance_status']))
+        self.assertEqual('unclaimed', execution.status(self.base)['status'])
+
+    def test_assistance_is_cancelled_when_fields_were_not_written(self):
+        packet = self.assistance_packet()
+        self.prepare(packet)
+        packet['result'] = 'not_written'
+        packet['snapshot']['operation_result'] = {'operation_id': packet['operation_id'],
+                                                'effect': 'not_written', 'source_ref': 'fixture:rejection'}
+        self.assertEqual('not_required', jira_backfill.readback(self.base, ISSUE, packet)['assistance_status'])
+        self.assertIsNone(jira_backfill.prepare_comment(self.base, ISSUE, packet)['native_request'])
+        self.assertEqual('unclaimed', execution.status(self.base)['status'])
+
+    def test_assistance_in_active_run_keeps_original_claim_and_rejects_stale_ownership(self):
+        task = {'issue_key': ISSUE, 'run_id': ISSUE + '-12345678', 'stage': 'pr_review',
+                'task_class': 'defect_fix', 'repositories': [], 'history': [], 'pending': None,
+                'facts': {'jira_routing': {'issue_id': '123', 'issue_type_id': '10011', 'issue_type_name': 'Bug',
+                                           'task_class': 'defect_fix', 'source_ref': 'fixture:issue'}}}
+        save_task(self.base, task)
+        marker = jira_watermark.status(self.base, task_store.read_task(self.base, ISSUE))
+        packet = self.assistance_packet()
+        snapshot = packet['snapshot']
+        snapshot['issue']['id'] = marker['ownership']['issue_id']
+        fields = snapshot['issue']['fields']
+        fields.update(marker['expected_fields'], status={'name': '正在进行'})
+        self.assisted_fields(packet)
+        fields[marker['marker_fields']['station']] = 'b' * 32
+        with self.assertRaises(ValueError):
+            jira_backfill.prepare_comment(self.base, ISSUE, packet)
+        fields.update(marker['expected_fields'])
+        prepared = jira_backfill.prepare_comment(self.base, ISSUE, packet)
+        snapshot['comment'] = {'id': '22', 'author': {'accountId': 'fixture-user'},
+                               'body': prepared['native_request']['body']}
+        packet['result'] = 'created'
+        snapshot['source_ref'] = 'fixture:comment-post'
+        receipt = jira_backfill.readback_comment(self.base, ISSUE, packet)
+        self.assertEqual(('intent', 'created', '22'), (receipt['status'], receipt['assistance_status'], receipt['comment_id']))
+        self.assertEqual(receipt, jira_backfill.readback_comment(self.base, ISSUE, packet))
+        del packet['result']
+        with self.assertRaisesRegex(ValueError, '独立回读'):
+            jira_backfill.readback_comment(self.base, ISSUE, packet)
+        snapshot['source_ref'] = 'fixture:comment-get'
+        self.assertEqual('verified', jira_backfill.readback_comment(self.base, ISSUE, packet)['status'])
+        self.assertEqual('occupied', execution.status(self.base)['status'])
+        self.assertEqual(task['run_id'], task_store.read_task(self.base, ISSUE)['run_id'])
 
 
 if __name__ == '__main__':

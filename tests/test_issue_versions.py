@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from workflow import external_sync, git_refs, issue_versions, repair_delivery, task, task_store
 from projects.tapdata.scripts import affected_versions
-from station_fixture import save_task as save_station_task
+from station_fixture import save_task as save_station_task, source_product
 
 
 from station_fixture import task_state_snapshot
@@ -29,6 +29,7 @@ class IssueVersionsTests(unittest.TestCase):
         self.base = Path(temp.name)
         product = self.base / "product"
         shutil.copytree(ROOT / "projects/tapdata", product / "projects/tapdata")
+        source_product(product)
         (self.base / ".agenticops").mkdir()
         (self.base / ".agenticops/station.json").write_text(json.dumps({"product_root": str(product), "project": "tapdata"}))
         self.task = {"issue_key": "TAP-123", "run_id": "run-0123456789ab", "task_class": "defect_fix",

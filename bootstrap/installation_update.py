@@ -212,9 +212,9 @@ def prepare(root, args):
     if args.mode == 'recover-install' and before != after:
         raise ValueError('原版本维护恢复必须同 epoch（当前=%s，目标=%s）；请选择与原安装同 epoch 的维护补丁。跨 epoch 升级请使用 update，按目标兼容模式核实在途操作和停写；旧模式目标才要求退出并 purge' % (before, after))
     station_compatibility.check_upgrade(root, original, target)
-    stations = station_compatibility.load_station_registry(root, required=args.mode == 'recover-install' or before != after)
+    # 同代更新也要在切换前核实停写范围，不能等写完产品记录才发现登记清单丢失。
+    stations = station_compatibility.load_station_registry(root, required=True)
     if getattr(args, 'automatic', False):
-        stations = station_compatibility.load_station_registry(root, required=True)
         if json.loads(args.expected_stations or 'null') != stations:
             raise ValueError('检查后登记工位范围变化；重新检查，不扩大自动更新范围')
         from workflow import station_context

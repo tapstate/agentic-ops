@@ -15,7 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from workflow import jira_worklog as log, jira_watermark, task_store, external_sync, station_archive
-from station_fixture import save_task, ownership_snapshot
+from station_fixture import save_task, ownership_snapshot, tapdata_source
 
 
 class WorklogTests(unittest.TestCase):
@@ -115,7 +115,7 @@ class WorklogTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         (self.base / '.agenticops').mkdir()
         task_store._write_json_atomic(self.base / '.agenticops/station.json',
-                                     {'product_root': str(ROOT), 'project': 'tapdata'})
+                                     {'product_root': str(tapdata_source(self.base)), 'project': 'tapdata'})
         self.task = {'issue_key': 'TAP-123', 'run_id': 'run-0123456789ab', 'task_class': 'defect_fix',
                      'stage': 'implementation', 'facts': {}, 'history': [], 'pending': None, 'repositories': []}
         save_task(self.base, self.task)

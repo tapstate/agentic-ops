@@ -1,42 +1,31 @@
-# Agent引导安装指引
+# 在当前目录初始化 AgenticOps 项目
 
-适合把安装和项目工位初始化交给 Codex、Claude Code 等 AI Agent 完成。你仍然负责确认目录、账号访问权限以及 Agent 提出的任何外部写入或高风险操作；AgenticOps 的 Workflow 检查点会约束本地阶段推进，原生工具调用由平台与服务端权限处理。
+## 发给 Agent 的请求
 
-这条路径只安装到安装目录并初始化一个 TapData 项目工位，不接管 Jira 任务、不修改业务仓库，也不提交、推送或合并代码。
+研发可从[快速上手](../usage-guide.md#1-安装)复制请求。已收到安装委托的 Agent 直接执行下列步骤，留在原项目目录，不跟随安装脚本的通用提示另开安装目录。
 
-## 1. 创建空工位目录
+## 核实环境并安装
 
-选择一个不在 `~/.agentic-ops`、`~/.agentic-ops-repos` 或任何业务仓库内的位置。目录必须为空，避免 AgenticOps 初始化时覆盖你的文件。以下以 `~/agenticops-tapdata` 为例：
+1. 核对客户端项目根目录和终端路径。首次绑定须为独立空目录，含隐藏文件也要检查。避开链接、仓库、安装、源码池、工位和其他项目。已有 `.agenticops-project.json` 时核实原绑定，匹配则复用。冲突时保留文件并说明原因，不擅自换址。
+2. 检查 Git 和已有安装。系统默认 Python 版本不影响安装。优先核实原绑定或指定位置，默认查 `AGENTIC_OPS_HOME` 或 `~/.agentic-ops`。核对 `.local/product.json` 的模式、来源、分支和实际版本。若不支持 `project open`，按[更新与回退](update-and-rollback.md)核实升级授权并保留原工位及任务。
+3. 未安装时执行[终端安装命令](../usage-guide.md#终端安装)，核实安装路径和提交。网页不可读时使用已授权的 GitHub 连接或 Git SSH 从 `git@github.com:tapstate/agentic-ops.git` 的 `main` 读取 `docs/usage-guide.md`。所有临时文件放在项目外。缺环境或[访问权限](../security/git-ssh-access.md)时集中引导补齐，不索取凭据。无法核实来源时暂停下载。
+
+安装器提示缺少 Python 时，向研发展示来源、版本和完整安装位置，确认后才可按[下载说明](git-ssh-install.md#产品专用-python)在原安装脚本参数中添加 `--confirm-python-download`。拒绝或没有回答时停在安装前。不要修改系统 Python、全局 PATH 或项目依赖。
+
+## 确认并核验项目
+
+在最初打开的目录运行。示例使用 TapData，其他项目或自定义安装用已核实的标识和路径。
 
 ```sh
-mkdir -p "$HOME/agenticops-tapdata"
-cd "$HOME/agenticops-tapdata"
+"${AGENTIC_OPS_HOME:-$HOME/.agentic-ops}/agenticops" project open --project tapdata --path "$(pwd -P)" --json
 ```
 
-开始前还要确保本机已有 Git、Python 3.12.x，且 Git SSH 可以读取 `tapstate/agentic-ops` 与 TapData 项目所需仓库。具体检查见[Git SSH 授权指引](../security/git-ssh-access.md)。
+返回 `confirmation_required` 时，展示安装位置、项目、工位概览和完整路径。换址同时展示新旧位置，保留原目录。明确确认后才执行返回的 `confirmation_command`，路径或绑定变化时重新预览。同址且 `entry_ready=true` 时直接复用。
 
-## 2. 从该目录启动 Agent
-
-在当前目录启动你平时使用的 Agent，例如在终端直接启动 Codex 或 Claude Code。此时目录仍然只是空工位；不要先手动克隆 AgenticOps，也不要在这里克隆 TapData 业务仓库。
-
-## 3. 把安装请求发送给 Agent
-
-将下面提示词中的文档地址、项目名、工位 按实际情况替换后，发给同一会话中的 Agent。示例使用现役 `main` 的首次使用指引，明确要求它只在当前目录初始化工位：
-
-```text
-根据 https://raw.githubusercontent.com/tapstate/agentic-ops/main/docs/usage-guide.md 安装并初始化 tapdata 项目：工位为当前 cwd 目录，源码缓存由产品根自动管理。
-
-开始前先确认当前 cwd 是空目录，且它不在安装目录、源码池或业务仓库内；检查 Git、Python 3.12.x 与 Git SSH 权限。按文档中的 Git SSH 安装入口获取并执行安装脚本，安装到 ~/.agentic-ops（显式传 --install-home，避免已有 AGENTIC_OPS_HOME 改变目标），沿用脚本默认仓库，不重复指定 --repository，初始化当前 cwd 为 tapdata 工位，并执行 doctor 验证接线。不要接管 Jira 任务、准备业务仓库、修改业务代码、提交、推送或合并；遇到权限、目录冲突或外部写入确认时停下并说明原因和所需决定。
+```sh
+"${AGENTIC_OPS_HOME:-$HOME/.agentic-ops}/agenticops" project status --project tapdata --json
 ```
 
-## 完成标准
+核对 `entry_ready=true`、`directory`、`project` 和 `product_root`，检查项目指引、客户端技能引用和原工位。没有工位也可完成初始化。此时不建工位、不下载业务源码、不接管任务或写入 Jira。
 
-Agent 应回报以下可核验结果：
-
-- 安装目录已安装在 `~/.agentic-ops`；
-- 当前 cwd 已初始化为 `tapdata` 工位，包含生成的 `./agenticops` 与 `.agenticops/station.json`；
-- `./agenticops station doctor` 已通过；
-- 工位配置、完整独立源码和唯一运行现场分别位于 config/source/runtime；正式档案位于 Product Root `.archive/<run-id>`。源码池由产品根自动管理，仅加速接管时的独立源码下载。
-- 业务工位必须从安装目录初始化；产品源码目录会随维护分支和提交变化，公开入口拒绝将其绑定为业务工位 Product Root。候选版本接管测试先安装到隔离目录，再从该快照创建工位。
-
-安装和初始化结束后，先结束这次从空目录启动的 Agent 会话，再从该工位重新启动 Agent：`./agenticops station start codex` 或 `./agenticops station start claude`。这样 Agent 才会在启动时加载当前项目指引。新工位不生成通用 Hook；旧接线迁移按[常见问题](faq.md)显式处理。随后才按[首次使用指引](../usage-guide.md)接管具体 Jira 任务。
+回报版本、安装路径、项目路径和待处理项。当前会话已加载指引、技能和权限时可继续，否则在同一项目新开会话再核实。

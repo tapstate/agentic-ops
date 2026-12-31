@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
 import test_station_records as records
-from station_fixture import coordination_proof, ownership_snapshot
+from station_fixture import coordination_proof, ownership_snapshot, source_product
 from workflow import station, station_archive, station_operation, task_store, task_handoff
 
 
@@ -205,6 +205,7 @@ class HandoffTests(unittest.TestCase):
         packet = json.loads(receipt['body'].split('```json\n', 1)[1].split('\n```', 1)[0])
         self.assertNotEqual(first_packet['repositories'], packet['repositories'])
         fresh_product = self.root / 'fresh-product'
+        source_product(fresh_product)
         for name in ('projects', 'contracts', 'policies'):
             shutil.copytree(self.product / name, fresh_product / name)
         shutil.rmtree(self.ws)

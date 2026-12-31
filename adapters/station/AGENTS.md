@@ -11,6 +11,10 @@
 - 活动授权与证据：`.agenticops/authorization.json`、`.agenticops/evidence/`
 - 持久配置：`config/`；独立源码：`source/<owner>/<repo>/`；唯一运行现场：`runtime/`；正式归档：Product Root 的 `.archive/<run-id>/`
 
+项目导航入口为 `"__AGENTIC_OPS_HOME__/agenticops" project open --project __AGENTIC_OPS_PROJECT__`。首次向研发展示完整路径并取得明确确认，再生成或绑定。原工位可独立继续，升级不等于确认创建项目目录。若启动环境提供 `AGENTICOPS_REQUESTED_ISSUE`，它只定位本会话的目标票。先核对工位、原运行、未结操作和 Jira 归属，按研发请求继续，不据此授予实施权限。收到另一票时仅给出单独会话的接续入口，不带入当前票的授权与证据。
+
+由项目会话委托时，先向来源会话回报工位身份、票号、安装版本、已有运行及未结事项，核实本票委托、候选和交接后再继续。方案、进度、需要研发决定的事项与验收证据回到来源会话，不复制执行身份、凭据或敏感原文。
+
 受管写入前先按 `__AGENTIC_OPS_HOME__/docs/architecture/single-task-station.md` 的“执行接管（当前源码）”使用本会话标识；只读查看原占用，有冲突先协调交接。正常启动已提供标识，手动平台为当前会话生成一次并复用，禁止借用其它会话标识。
 
 当前 Project Profile、准入及 Skill 位于：
@@ -29,11 +33,13 @@ Codex 的 `.agents/skills/`、Claude Code 的 `.claude/skills/` 链接到同一�
 
 ## 当前任务操作
 
+产品指引或 Skill 中以 python3 调用 AgenticOps 脚本时，使用 `__AO_PRODUCT_PYTHON__`。业务项目命令使用项目自己的环境。
+
 任务接管与工作清理、任务清理、任务归档、release 的职责分别由工位合同定义。开始前必须先读取当前项目 `.agents/skills/` 或 `.claude/skills/` 中匹配的 Project Skill。memory 只能作为历史线索；当前产品规则和实际 CLI 是依据。Skill 缺失或越界时，提示从工位根执行 `./agenticops station repair`，不使用越界材料。若绑定产品根中的现役 Project 规则、合同、CLI 与原授权可核验，按同一成果标准接管；规则来源、权限或安全路径无法核验时，只停止受影响的副作用步骤，继续无依赖的准备，不手改状态。
 
 ```bash
-__AGENTIC_OPS_HOME__/.local/venv/product/bin/python __AGENTIC_OPS_HOME__/workflow/task.py status --issue-key <JIRA-KEY> --dir <项目工位>
-__AGENTIC_OPS_HOME__/.local/venv/product/bin/python __AGENTIC_OPS_HOME__/workflow/task.py repository context --issue-key <JIRA-KEY> --json --dir <项目工位>
+__AO_PRODUCT_PYTHON__ __AO_TASK_SCRIPT__ status --issue-key <JIRA-KEY> --dir <项目工位>
+__AO_PRODUCT_PYTHON__ __AO_TASK_SCRIPT__ repository context --issue-key <JIRA-KEY> --json --dir <项目工位>
 ```
 
 - 接管前 current 必须为空且没有未完成 operation；完成任务也必须由研发明确释放，不能自动接新任务。接管失败保留同 run、同 operation 恢复，不新建运行编号伪装重试。

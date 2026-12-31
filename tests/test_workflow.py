@@ -450,11 +450,11 @@ def main():
     check_operation_output()
     # 生命周期的资源安全、双工位、恢复与精确清理在独立同版测试覆盖；
     # 本文件保留通用 CLI、CI、证据脱敏和项目规则合同。
-    from station_fixture import save_task
+    from station_fixture import save_task, tapdata_source
     ws = Path(tempfile.mkdtemp(prefix="aogate-wf-"))
     try:
         task_store._write_json_atomic(ws / ".agenticops/station.json", {
-            "schema_version": 4, "station_id": "a" * 32, "product_root": str(ROOT), "source_pool": str(ws / "pool"),
+            "schema_version": 4, "station_id": "a" * 32, "product_root": str(tapdata_source(ws)), "source_pool": str(ws / "pool"),
             "project": "tapdata", "agents": ["codex"]})
         task_store._write_json_atomic(ws / ".agenticops/init.json", {
             "station_state_epoch": json.loads((ROOT / "contracts/station-state-compatibility.json").read_text())["station_state_epoch"]})

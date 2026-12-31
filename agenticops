@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 # AO_PRODUCT_SHELL_BEGIN
-exec python3 -c 'import sys; from pathlib import Path; p=Path(sys.argv[1]).resolve(); l=p.parents[0]/"bootstrap/product_access.py"; n={"__file__":str(l),"_AO_LOADER_SOURCE":l.read_bytes()}; exec(compile(n["_AO_LOADER_SOURCE"],str(l),"exec"),n); raise SystemExit(n["shell_entry"](str(p),sys.argv[2:]))' "$0" "$@"
+set -euo pipefail
+script="$0"
+while [[ -L $script ]]; do
+  link="$(readlink "$script")"
+  if [[ $link == /* ]]; then script="$link"; else script="$(dirname -- "$script")/$link"; fi
+done
+root="$(CDPATH= cd -- "$(dirname -- "$script")" && pwd -P)"
+if [[ ${1:-} == install && ! -e "$root/.local/product.json" ]]; then
+  shift
+  exec bash "$root/bootstrap/install.sh" "$@"
+fi
+. "$root/bootstrap/python-bootstrap.sh"
+ao_python_entry "$root/agenticops" "$root" "$@"
 # AO_PRODUCT_SHELL_END
 set -euo pipefail
 
@@ -11,8 +23,10 @@ usage() {
   cat <<'EOF'
 用法：
   agenticops install [install 参数]
+  agenticops repair-python --writers-stopped [--confirm-python-download]
   agenticops setup [--source-pool <目录>]
   agenticops agents
+  agenticops project <open|status|prepare|start> --project <项目> [参数]
   agenticops version
   agenticops station <init|status|doctor|repair|start|list|identity|prune|purge|source-update> [参数]
   agenticops update [--to-ref <完整SHA> --expected-current-ref <完整SHA>] [--check [--probe]|--resume] [--writers-stopped]
@@ -20,8 +34,9 @@ usage() {
   agenticops rollback
 
 用户目录：
-  安装目录：默认 ~/.agentic-ops，保存产品配置和 source-pool
-  工位：项目工作目录；station init/doctor/repair 在此操作
+  安装目录：默认 ~/.agentic-ops，检查版本、配置项目和管理更新
+  项目目录：project open 确认位置，每个问题开独立会话
+  工位：按票自动选择和准备独立工作目录，保留 station 直接入口
 EOF
 }
 
@@ -124,6 +139,9 @@ start_agent() {
     --product-root "$product_root" --lifecycle-held register --station "$station"
   lifecycle_release_lock
   trap - EXIT
+  # 仅展示项目入口，不因升级、启动或脚本调用创建项目目录。
+  python3 "$product_root/bootstrap/project_entry.py" hint --station "$station" >&2 ||
+    printf '[AgenticOps][项目] 暂不能展示项目入口，可继续使用当前工位。\n' >&2
   ao_stage="进入工位并启动 Agent"
   cd "$station"
   printf '[AgenticOps][启动][进行] 启动 Agent：%s\n' "$agent_name" >&2
@@ -204,6 +222,10 @@ if [ "$command_name" = "station" ]; then
 fi
 
 case "$command_name" in
+  project)
+    test "$station_scope" -eq 0 || { usage >&2; exit 2; }
+    exec python3 "$product_root/bootstrap/project_entry.py" "$@"
+    ;;
   version)
     test "$station_scope" -eq 0 && test "$#" -eq 0 || { usage >&2; exit 2; }
     exec python3 "$product_root/bootstrap/product_version.py" --product-root "$product_root" --allow-dirty

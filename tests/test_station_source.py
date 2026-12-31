@@ -15,6 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from workflow import station_source as source, station_operation as operations, task_store
+from station_fixture import source_product
 
 
 class GitProcessTests(unittest.TestCase):
@@ -52,6 +53,7 @@ class SourceFixture:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
+        source_product(self.root / "product")
         shutil.copytree(ROOT / "contracts", self.root / "product/contracts")
         shutil.copytree(ROOT / "projects", self.root / "product/projects")
         self.ws = self.root / "station"

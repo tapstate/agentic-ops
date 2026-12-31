@@ -5,6 +5,7 @@
     "note": "jira.status_sync 供状态同步使用，jira.transitions_config 供字段采集与人工接力使用；workflows_by_issue_type 仅供按事务类型只读查询，不推进本地阶段，其任务类型映射于 2026-09-01 由 TAP-12773 核验。实际转换须回读 Jira，优先使用稳定 ID，未映射的状态或流转不得猜测。"
   },
   "profile_id": "tapdata",
+  "entry_directory": "TapData",
   "wiki_repository": "tapstate/wiki",
   "wiki_update_before_takeover": true,
   "jira": {
@@ -106,6 +107,7 @@
         },
         "merged": {
           "external_settlement": true,
+          "external_primary_domain": "product",
           "local_stages": [
             "ci_validation"
           ],

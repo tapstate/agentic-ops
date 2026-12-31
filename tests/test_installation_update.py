@@ -277,6 +277,25 @@ class InstallationUpdateTests(unittest.TestCase):
         self.assertEqual('unchanged', update.execute(self.install, self.args)['status'])
         self.assertEqual(before, product_state.load(self.install))
 
+    def test_same_epoch_update_rejects_missing_registry_before_switch(self):
+        task = self.bound()
+        before = task.read_bytes()
+        self.git(self.seed, 'branch', 'same-epoch', self.patch)
+        document = dict(product_state.load(self.install), tracking_branch='same-epoch')
+        product_state.save(self.install, document)
+        self.registry.unlink()
+        for pinned, check in ((True, True), (True, False), (False, False)):
+            with self.subTest(pinned=pinned, check=check):
+                self.args.to_ref = self.patch if pinned else None
+                self.args.expected_current_ref = self.original if pinned else None
+                self.args.check = check
+                with self.assertRaisesRegex(ValueError, '登记清单缺失'):
+                    update.execute(self.install, self.args)
+                self.assertEqual(self.original, self.git(self.install, 'rev-parse', 'HEAD'))
+                self.assertEqual(document, product_state.load(self.install))
+                self.assertEqual(before, task.read_bytes())
+                self.assertFalse(self.registry.exists())
+
     def test_pinned_old_epoch_before_cross_epoch_tip_and_first_old_client(self):
         task = self.bound()
         before = task.read_bytes()

@@ -5,6 +5,7 @@ import shutil
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parent)]
@@ -36,6 +37,42 @@ class ExecutionTests(unittest.TestCase):
     def transfer(self, observed=None, decision='user:handoff'):
         return execution.claim(self.ws, '新会话', observed or execution.status(self.ws)['control_digest'],
                                'agent:已停写并核对原操作', decision)
+
+    def project_target(self):
+        from workflow import station_context
+        binding = station_context.read_binding(self.ws)
+        target = {k: binding[k] for k in ("station_id", "product_root", "project")}
+        target.update(station=str(self.ws.resolve()), issue_key="TAP-123", run_id=None)
+        return target
+
+    def test_project_launch_rejects_wrong_station_ticket_and_retired_run(self):
+        target = self.project_target()
+        for change in ({"station_id": "0"*32}, {"run_id": "run-retired"}, {"issue_key": None}):
+            with mock.patch.dict(os.environ, {execution.PROJECT_TARGET: json.dumps(dict(target, **change))}):
+                with self.assertRaises(ValueError):
+                    self.heartbeat()
+                with self.assertRaises(ValueError):
+                    self.transfer()
+                self.assertEqual("unclaimed", execution.status(self.ws)["status"])
+        with mock.patch.dict(os.environ, {execution.PROJECT_TARGET: json.dumps(target)}):
+            with self.assertRaisesRegex(ValueError, "任务或原运行"):
+                execution.require_target(self.ws, "TAP-234")
+            self.heartbeat()
+            self.assertEqual(A, execution.status(self.ws)["session_id"])
+
+    def test_wrong_ticket_timer_never_claims_a_fresh_station(self):
+        from workflow import jira_worklog
+        args = SimpleNamespace(dir=self.ws, action="start", issue_key="TAP-234", expected_run_id=None,
+                               category="takeover", segment_id="takeover-123", summary="准备接管")
+        with mock.patch.dict(os.environ, {execution.PROJECT_TARGET: json.dumps(self.project_target())}):
+            with self.assertRaisesRegex(ValueError, "任务或原运行"):
+                jira_worklog.command(args)
+            self.assertEqual("unclaimed", execution.status(self.ws)["status"])
+            self.assertFalse(jira_worklog.state_path(self.ws, args.issue_key).exists())
+            args.issue_key = "TAP-123"
+            with mock.patch("builtins.print"):
+                jira_worklog.command(args)
+            self.assertEqual(args.segment_id, jira_worklog.load(self.ws, args.issue_key)["active"])
 
     def test_missing_identity_allows_read_but_not_write(self):
         os.environ.pop(execution.SESSION_ENV)

@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from workflow import failures, task_store
-from station_fixture import save_task as save_station_task
+from station_fixture import save_task as save_station_task, tapdata_source
 
 
 class FailureTests(unittest.TestCase):
@@ -18,7 +18,7 @@ class FailureTests(unittest.TestCase):
         self.base = Path(self.temp.name)
         (self.base / ".agenticops").mkdir()
         (self.base / ".agenticops/station.json").write_text(json.dumps({
-            "schema_version": 1, "product_root": str(ROOT), "project": "tapdata", "agents": []}))
+            "schema_version": 1, "product_root": str(tapdata_source(self.base)), "project": "tapdata", "agents": []}))
         self.task = {"issue_key": "DEMO-1", "run_id": "run-one", "task_class": "technical_task",
                      "stage": "implementation", "facts": {}, "history": [], "pending": None,
                      "repositories": [{"repository": "owner/repo"}]}

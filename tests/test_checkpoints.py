@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "bootstrap"))
 from workflow import authorization, jira_status, task, task_checks, task_store
-from station_fixture import product_cli, save_task as save_station_task
+from station_fixture import product_cli, save_task as save_station_task, tapdata_source
 from agent_registry import discover
 from render import check_checkpoint_migration
 from station_paths import StationDirectory
@@ -32,7 +32,7 @@ class CheckpointTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
         task_store._write_json_atomic(self.base / ".agenticops/station.json",
-                                     {"product_root": str(ROOT), "project": "tapdata"})
+                                     {"product_root": str(tapdata_source(self.base)), "project": "tapdata"})
         self.state = {"issue_key": "TAP-123", "run_id": "run-0123456789ab", "task_class": "technical_task",
                       "stage": "waiting_takeover", "facts": {}, "repositories": [], "pending": None, "history": []}
         self.save()
@@ -139,7 +139,13 @@ class CheckpointTests(unittest.TestCase):
                     authorization.cmd_reconfirm(self.renewal(record, expected_q2_digest="new-q2"))
                 self.assertEqual(before, self.auth_path.read_bytes())
 
+    def bind_source_launcher(self):
+        # 启动参数测试直接调用本检出的入口，工位须绑定同一产品。
+        config = self.base / ".agenticops/station.json"
+        task_store._write_json_atomic(config, dict(json.loads(config.read_text()), product_root=str(ROOT)))
+
     def test_start_help_and_invalid_agent_leave_station_untouched(self):
+        self.bind_source_launcher()
         before = {str(p.relative_to(self.base)): p.read_bytes() for p in self.base.rglob("*") if p.is_file()}
         for arguments, expected in ((["--help"], 0), (["--agent", "does-not-exist"], 2),
                                     (["--agent", "codex"], 2)):
@@ -152,6 +158,7 @@ class CheckpointTests(unittest.TestCase):
 
     def test_start_without_terminal_rejects_before_refresh(self):
         import os
+        self.bind_source_launcher()
         config_path = self.base / ".agenticops/station.json"
         config = json.loads(config_path.read_text())
         config["agents"] = ["codex"]

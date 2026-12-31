@@ -584,7 +584,10 @@ def retry(base, state, segment_id, snapshot):
 
 def command(args):
     mutating = args.action != 'status'
-    with task_store.task_state_lock(args.dir, execution=mutating, ownership=False, refresh_activity=False):
+    if mutating:
+        # 尚未接管时没有 current 可供 enter 核对，先拒绝错票并避免留下执行占用。
+        execution.require_target(args.dir, args.issue_key)
+    with task_store.task_state_lock(args.dir, execution=False):
         state = load(args.dir, args.issue_key)
         request = None
         if mutating:
@@ -623,7 +626,15 @@ def command(args):
                         retry(args.dir, state, args.segment_id, snapshot)
                     elif args.action == 'bind':
                         request = bind(args.dir, state, args.segment_id, snapshot)
-            save(args.dir, state)  # 意图先原子落盘，成功后才输出可发送载荷。
+            # 尚未接管的计时段也会成为可恢复现场。持工位锁，跨位核实后才取得执行权。
+            if task is None and args.action in ('start', 'resume', 'prepare'):
+                from workflow import project_selection
+                with project_selection.dispatch(args.dir, args.issue_key):
+                    execution.enter(args.dir, coordination=False)
+                    save(args.dir, state)
+            else:
+                execution.enter(args.dir, coordination=False)
+                save(args.dir, state)  # 意图先原子落盘，成功后才输出可发送载荷。
         result = {'issue_key': args.issue_key, 'run_id': state['run_id'], 'active': state['active'],
                   'segments': [{k: v for k, v in row.items() if k not in ('request', 'session_id', 'request_digest', 'property_id', 'actor_account_id', 'issue_id')}
                                for row in state['segments'].values()],

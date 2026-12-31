@@ -425,6 +425,8 @@ def prepare_markers(base, task, state, snapshot):
             if (not isinstance(snapshot["not_applied_ref"], str) or not snapshot["not_applied_ref"].strip()
                     or actual != previous["previous_fields"]):
                 raise ValueError("重试必须确认原写入未生效，且当前四项仍等于原写前观察")
+            from workflow import project_selection
+            project_selection.require_owner(base, task["issue_key"], result["ownership"]["issue_id"])
             result.update(outcome="ready", reason="original_write_not_applied",
                           native_request={"issue_key": task["issue_key"], "fields": result["expected_fields"]})
             save_state(base, task, state)
@@ -469,6 +471,8 @@ def prepare_markers(base, task, state, snapshot):
                       readback_ref=snapshot["source_ref"], readback_fields=actual, readback_value=record["version"],
                       verified_ref=snapshot["source_ref"])
     else:
+        from workflow import project_selection
+        project_selection.require_owner(base, task["issue_key"], ownership["issue_id"])
         record.update(outcome="ready", reason="markers_prepared", native_request={"issue_key": task["issue_key"], "fields": expected})
     facts = task.setdefault("facts", {})
     facts.setdefault("jira_snapshot", snapshot)

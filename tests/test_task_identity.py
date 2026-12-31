@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "bootstrap"))
 from bootstrap import render, station_registry
+from station_fixture import source_product
 from workflow import archive_store, station_operation, task_store
 
 
@@ -20,6 +21,7 @@ class TaskIdentityTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.station = Path(self.temporary.name) / "station"
         self.product = Path(self.temporary.name) / "product"
+        source_product(self.product)
         (self.product / "contracts").mkdir(parents=True)
         (self.product / "contracts/station-state-compatibility.json").write_text(
             (ROOT / "contracts/station-state-compatibility.json").read_text()

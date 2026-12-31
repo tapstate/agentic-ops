@@ -29,10 +29,12 @@ from skill_wiring import validate_skill, shared_skill_sources, unique_skill_sour
 from station_paths import StationDirectory, station_artifact_path
 from station_compatibility import (
     load_manifest,
+    load_station_registry,
     require_station_can_adopt,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from bootstrap import project_paths
 from workflow import project_rules, task_store, station_context, station_layout
 
 
@@ -78,6 +80,9 @@ def write_json_atomic(path, document):
 def replacements(install_root, project, manifest=None):
     values = {
         "__AGENTIC_OPS_HOME__": str(install_root.resolve()),
+        "__AO_SHELL_HOME__": shlex.quote(str(install_root.resolve())),
+        "__AO_PRODUCT_PYTHON__": shlex.quote(str(install_root.resolve() / ".local/venv/product/bin/python")),
+        "__AO_TASK_SCRIPT__": shlex.quote(str(install_root.resolve() / "workflow/task.py")),
         "__AGENTIC_OPS_PROJECT__": project,
     }
     return values
@@ -579,9 +584,16 @@ def main():
         if arguments.resolve_project or not station.exists():
             project = resolve_station_project(install_root, station, arguments.project,
                                               arguments.refresh or arguments.check)
-            if arguments.resolve_project:
-                print(project)
-                return 0
+        if not arguments.check and (install_root / ".local/product.json").is_file():
+            # repair/start 在刷新后会补登。清单整体异常时，不能先改原接线再发现无法登记。
+            if load_product_state(install_root)["mode"] == "installed":
+                load_station_registry(install_root, required=True)
+        if not (arguments.refresh or arguments.check):
+            requested_source_pool = arguments.source_pool or load_product_state(install_root)["source_pool"]
+            project_paths.require_separate(install_root, station, requested_source_pool)
+        if arguments.resolve_project:
+            print(project)
+            return 0
         station.mkdir(parents=True, exist_ok=True)
         with StationDirectory(station) as tree:
             config, legacy = load_station(station, tree)
@@ -593,7 +605,6 @@ def main():
                 requested_source_pool = config["source_pool"]
             else:
                 requested_agents = arguments.agent
-                requested_source_pool = arguments.source_pool or load_product_state(install_root)["source_pool"]
 
             if arguments.check:
                 _, all_manifests = select(install_root, None)

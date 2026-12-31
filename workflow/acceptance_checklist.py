@@ -115,6 +115,32 @@ def candidates(report, profile):
     return result
 
 
+def primary_repositories(profile, status_rules):
+    """仅按当前任务类型的外部交付配置筛选主仓，附属仓仍须逐项验收。"""
+    catalog = profile['repositories']['repositories']
+    merged = status_rules.get('attempts', {}).get('merged', {})
+    if 'external_primary_domain' not in merged:
+        return catalog.keys()
+    domain = merged['external_primary_domain']
+    if not text(domain):
+        raise ValueError('外部主交付仓库领域配置无效')
+    return {name for name, spec in catalog.items()
+            if isinstance(spec.get('domains'), list) and domain in spec['domains']}
+
+
+def conflicting_trees(stations):
+    """同仓同一提交只能对应一棵树，包括直接快进至 PR Head 的合并。"""
+    trees = {}
+    for key, row in stations.items():
+        pr = row.get('pr') or {}
+        for revision, tree in ((row['base_sha'], row.get('base_tree')), (row['head_sha'], row.get('head_tree')),
+                               (pr.get('head_sha'), pr.get('head_tree')), (pr.get('merge_sha'), pr.get('merge_tree'))):
+            if commit(revision) and text(tree):
+                by_tree = trees.setdefault((row['repository'], revision), {})
+                by_tree.setdefault(tree, set()).add(key)
+    return {key for by_tree in trees.values() if len(by_tree) > 1 for keys in by_tree.values() for key in keys}
+
+
 def pr_matches(row):
     pr = row.get('pr') or {}
     url = urlsplit(pr.get('url', ''))
@@ -391,6 +417,9 @@ def external(base, issue, document):
         add('scope', 'pending', reason='缺少适用产出、需求、客户影响或经确认的交付范围')
     if ids - declared_set:
         add('unplanned_candidate', 'blocked', reason='发现未纳入验收范围的候选')
+    primary = primary_repositories(profile, status_rules)
+    if stations and not any(stations[key]['repository'] in primary for key in ids & declared_set):
+        add('primary_delivery', 'pending', ('delivery',), '缺少项目指定领域的主交付，辅助 PR 不能单独证明整单交付')
     for key in sorted(declared_set - ids):
         add(key + ':candidate', 'unknown', reason='缺少已承诺交付线的仓库、分支及候选 SHA')
     if output_evidence and (not text(output.get('source_ref')) or not commit(output.get('digest'))
@@ -403,6 +432,7 @@ def external(base, issue, document):
     owner = (snapshot['issue']['fields'].get('assignee') or {}).get('accountId')
     dependencies = {key: row['head_sha'] for key, row in stations.items()}
     delivery_revisions = {key: row['pr']['merge_sha'] for key, row in stations.items() if different_merge(row)}
+    conflicts = conflicting_trees(stations)
     open_targets = set(declared_set - ids)
     for key, row in stations.items():
         unchanged = (kind == 'repository_output' and rules.get('allow_no_source_change_plan')
@@ -429,10 +459,14 @@ def external(base, issue, document):
             if ci.get('target_revision') == row['head_sha'] and (
                     candidate['head_sha'] != row['head_sha'] or ci.get('dependency_revisions', {}) != delivery_deps):
                 ci_source = (row, {name: sha for name, sha in dependencies.items() if name != key})
-        structured[key] = structured_verification(issue, scope, key, candidate,
-                                                 {name: sha for name, sha in revisions.items() if name != key},
-                                                 material, dict(rules, verification_plan=None) if unchanged else rules,
-                                                 add, ci_source=ci_source)
+        if key in conflicts:
+            add(key + ':tree_conflict', 'blocked', reason='同一提交的树回读冲突，请核实基线、PR Head 和实际合并树')
+            structured[key] = {}
+        else:
+            structured[key] = structured_verification(issue, scope, key, candidate,
+                                                     {name: sha for name, sha in revisions.items() if name != key},
+                                                     material, dict(rules, verification_plan=None) if unchanged else rules,
+                                                     add, ci_source=ci_source)
         if delivery_revisions and not uses_actual_merge and not unchanged and rules.get('verification_plan'):
             add(key + ':merge_verification', 'pending', ('delivery',), '需核对实际合并版本的结构化验证报告')
         if unchanged:
@@ -487,6 +521,8 @@ def external(base, issue, document):
         missing_dependencies = any(revision is None for revision in needed_dependencies.values())
         if (target and row is None) or missing_dependencies:
             status, reason = 'UNKNOWN', '先核对该交付线或其依赖的候选版本'
+        elif (set(relevant) | {target}) & conflicts:
+            status, reason = 'UNKNOWN', '候选或依赖的提交树证据冲突，先核实原报告适用范围'
         else:
             status, reason = reuse_execution(criterion, observation, row, output, needed_dependencies, rules)
         if affected_delivery and (not executed_on_delivery or status != 'reusable'):

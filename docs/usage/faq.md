@@ -6,15 +6,15 @@
 
 ## `gh auth status` 或安装命令失败
 
-确认 Git、Python 3.12.x 和 GitHub CLI 已安装；再检查当前 GitHub 账号是否能读取 `tapstate/agentic-ops`。需要重新登录时按[gh 一键安装](gh-one-click-install.md)操作。没有 `gh` 时使用[Git SSH 安装](git-ssh-install.md)。
+先核实 Git 和 [Git SSH 读取权限](../security/git-ssh-access.md)。若已有 Python 3.12 未被发现，可[指定解释器](git-ssh-install.md#产品专用-python)。原安装的解释器不可用时，按[恢复说明](update-and-rollback.md#python-312-升级与回退)处理。仅使用 [gh 安装](gh-one-click-install.md)时需要 GitHub CLI 和对应仓库的访问权限。
 
 ## 安装目录已存在
 
-安装程序不会覆盖 `~/.agentic-ops`。这是已有安装时使用[更新与回退](update-and-rollback.md)的 `update`，不是重复运行安装。
+安装程序会保留原目录。从原来的[安装目录](../usage-guide.md#安装目录会话)打开项目，版本不支持时再按[更新与回退](update-and-rollback.md)处理。
 
 ## `doctor` 报接线漂移或 Agent 无法启动
 
-先运行 `~/.agentic-ops/agenticops station doctor --station <项目工位>`；确认后使用同一路径的 `repair --station <项目工位>`。不要手改 `.agenticops/station.json`、Hook 或生成的 Skill 链接。
+在项目目录，先让 Agent 用 [`project open`](project-entry.md#首次选目录) 刷新，再开新会话。若报错指向工位，从原安装执行 `agenticops station doctor --station <工位路径>`，核实后用 `agenticops station repair --station <同一路径>` 修复。不要手改绑定、Hook 或技能链接。
 
 ## 提示旧 Hook 或工位代际不兼容
 

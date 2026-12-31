@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # AO_PRODUCT_SHELL_BEGIN
-exec python3 -c 'import sys; from pathlib import Path; p=Path(sys.argv[1]).resolve(); l=p.parents[1]/"bootstrap/product_access.py"; n={"__file__":str(l),"_AO_LOADER_SOURCE":l.read_bytes()}; exec(compile(n["_AO_LOADER_SOURCE"],str(l),"exec"),n); raise SystemExit(n["shell_entry"](str(p),sys.argv[2:]))' "$0" "$@"
+set -euo pipefail
+root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
+. "$root/bootstrap/python-bootstrap.sh"
+ao_python_entry "$root/bootstrap/update.sh" "$root" "$@"
 # AO_PRODUCT_SHELL_END
 set -euo pipefail
 

@@ -310,6 +310,70 @@ class StationCompatibilityTests(unittest.TestCase):
             self.assertNotIn("Traceback", stderr.getvalue())
             self.assertIn("结构无效", stderr.getvalue())
 
+    def test_invalid_registry_cannot_hide_a_station_or_trigger_initialization(self):
+        self.assertEqual([], compatibility.load_station_registry(self.product_root))
+        self.write_registry([])
+        path = self.product_root / ".local/stations.json"
+        for raw in ('{"schema_version":1,"stations":["/missing"],"stations":[]}',
+                    '{"schema_version":1,"stations":[],"unexpected":true}',
+                    '{"schema_version":1,"stations":["relative"]}',
+                    '{"schema_version":1,"stations":["/a/../b"]}',
+                    '{"schema_version":1,"stations":["/a","/a"]}'):
+            path.write_text(raw)
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                compatibility.load_station_registry(self.product_root)
+            self.assertEqual(raw, path.read_text())
+        path.write_text('{"schema_version":1,"stations":[]}')
+        for target in (path, path.parent):
+            moved = target.rename(target.with_suffix(".other"))
+            target.symlink_to(moved)
+            with self.subTest(link=target), self.assertRaises(ValueError):
+                compatibility.load_station_registry(self.product_root)
+            target.unlink()
+            moved.rename(target)
+
+    def test_same_epoch_rollback_requires_visible_original_stations_for_assistance(self):
+        from workflow import jira_backfill
+
+        station = self.station.resolve()
+        self.write_registry([str(station)])
+        for contract in (jira_backfill.COMPATIBILITY_CONTRACT, jira_backfill.ASSISTANCE_CONTRACT):
+            (self.product_root / contract).touch()
+
+        def old_version(args, **kwargs):
+            return mock.Mock(returncode=0, stdout="" if args[-1] == jira_backfill.ASSISTANCE_CONTRACT else args[-1])
+
+        def rollback():
+            with mock.patch.object(compatibility, "manifest_at_ref", return_value=manifest(41)), \
+                    mock.patch.object(compatibility.subprocess, "run", side_effect=old_version):
+                return compatibility.check_upgrade(self.product_root, "new", "old", operation="rollback")
+
+        self.assertEqual([], rollback())
+        offline = station.rename(station.with_name("offline"))
+        with self.assertRaisesRegex(ValueError, "无法核实登记工位"):
+            rollback()
+        station.symlink_to(offline)
+        with self.assertRaisesRegex(ValueError, "无法核实登记工位"):
+            rollback()
+        station.unlink()
+        offline.rename(station)
+        binding = station / ".agenticops/station.json"
+        original = binding.read_bytes()
+        binding.write_text(json.dumps(dict(json.loads(original), product_root=str(station))))
+        with self.assertRaisesRegex(ValueError, "其它安装"):
+            rollback()
+        binding.write_bytes(original)
+
+        def disconnect(*args, **kwargs):
+            station.rename(offline)
+
+        with mock.patch.object(jira_backfill, "rollback_problem", side_effect=disconnect), \
+                self.assertRaisesRegex(ValueError, "无法核实登记工位"):
+            rollback()
+        offline.rename(station)
+        self.assertEqual([], rollback())
+        self.assertFalse(jira_backfill.state_path(station).exists())
+
     def test_completed_legacy_operation_is_history_not_a_new_cleanup_plan(self):
         from workflow import station_operation, engineering_baseline
         request = {'reason': '旧版已完成的退出'}
@@ -341,6 +405,13 @@ class StationCompatibilityTests(unittest.TestCase):
         (self.station / ".agenticops/current-task.json").write_text('{}')
         with self.assertRaises(ValueError):
             task_store.read_current(self.station)  # 产品可切换不表示任务材料已经有效。
+
+    def test_same_epoch_rollback_distinguishes_missing_from_empty_registry(self):
+        with mock.patch.object(compatibility, "manifest_at_ref", return_value=manifest(41)):
+            with self.assertRaisesRegex(ValueError, "登记清单缺失"):
+                compatibility.check_upgrade(self.product_root, "new", "old", operation="rollback")
+            self.write_registry([])
+            self.assertEqual([], compatibility.check_upgrade(self.product_root, "new", "old", operation="rollback"))
 
     def test_same_epoch_does_not_require_station_cleanup(self):
         with mock.patch.object(

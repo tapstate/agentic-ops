@@ -53,6 +53,8 @@ def require(base, issue, *, archival=False):
             or not str(identity.get('issue_id', '')).isdigit()
             or identity.get('session_id') != execution.session_id()):
         raise ValueError('四项接管标记归属尚未核验；先原生读取并 prepare/complete，暂停依赖归属的写入')
+    from workflow import project_selection
+    project_selection.require_owner(base, issue, identity['issue_id'])
 
 
 def preflight(base, issue, snapshot, task_class=None, repair_handoff=None):

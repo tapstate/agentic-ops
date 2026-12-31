@@ -12,6 +12,7 @@ import argparse
 import json
 import sys
 import subprocess
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -335,6 +336,119 @@ def impact_action(base, task):
                         "确无已证实版本时记录原因；写入结果未知先回读原操作。"}
 
 
+def collaboration_time(value):
+    try:
+        moment = datetime.fromisoformat(value)
+        return moment.isoformat(timespec="seconds") if moment.utcoffset() is not None else "未知"
+    except (TypeError, ValueError):
+        return "未知"
+
+
+def collaboration_draft(rows, report, state, rules, add):
+    """合并检查点与未同步的执行历史，不改变原验收依据及其回读绑定。"""
+    from workflow.quality_write import publication_executions
+    pending = {r["checkpoint"]: r for r in rows if r["kind"] == "publication_review"
+               and r["next_action"] == "assess_new_information"}
+    if report.get("revision") != state["revision"]:
+        return
+    records = report["publications"]
+    if any(record["status"] in ("draft", "confirmed", "intent", "unknown", "created", "deferred")
+           and not record.get("delivery_only") for record in records.values()):
+        return
+    stamps, plans, history = {}, {}, []
+    context = report["context"]
+    for index, event in enumerate(state["events"]):
+        command = event["command"]
+        payload = command["payload"]
+        if command["action"] == "item":
+            plan = payload["plan"]
+            plans[plan["id"]] = plan
+            continue
+        if command["action"] == "execute":
+            # 失败或未执行可先随暂停说明，不能等到自动检查点已通过才留痕。
+            item_id, run = payload["item_id"], payload["execution"]
+            item = report["items"].get(item_id)
+            if not item or plans[item_id]["timing"] != "after_fix" or run["raw_result"] == "PASS":
+                continue
+            if context.get("withdrawn_repositories") and not any(
+                    all(entry.get(k) == v for k, v in run.items()) for entry in publication_executions(item, context)):
+                continue
+            when = ("执行时间 " + collaboration_time(run["executed_at"]) if run.get("executed_at")
+                    else "观察时间 " + collaboration_time(run["observed_at"]))
+            result = run["raw_result"] + ("（%s）" % run["failure_kind"] if run["raw_result"] == "FAIL" else "")
+            line = ("验证历史（仅限当次结果）%s，%s，%s（%s，%s），执行 %s 得到 %s，%s，依据 %s。" %
+                    (run["repository"], run["target_revision"], run["case_ref"], run["case_version"], run["method"],
+                     run["id"], result, when, run["source_ref"]))
+            if not any(r["status"] == "verified" and line in r["body"] for r in records.values()):
+                history.append((index, line))
+            continue
+        if command["action"] in ("checkpoint", "auto_checkpoint"):
+            point = command["payload"]["checkpoint"]
+        elif command["action"] == "jira_status":
+            from workflow import jira_tests
+            point = jira_tests.acceptance_checkpoint(rules)
+            if report["checkpoints"].get(point, {}).get("mode") != "jira_status":
+                continue
+        else:
+            continue
+        stamps[point] = (index, event)
+    ordered = sorted(pending, key=lambda point: stamps.get(point, (-1, None))[0])
+    blocks = {}
+    for point in ordered:
+        view = report["checkpoints"][point]
+        event = stamps.get(point, (None, None))[1]
+        title = view["handoff"]["title"]
+        if event:
+            stamp = collaboration_time(event["at"])
+            version = event["context"]["facts"].get("agenticops_recording_version") or "未知"
+            title += "（登记于%s，AgenticOps %s）" % (stamp, version)
+            if command_at := event["command"]["payload"].get("decision", {}).get("proof", {}).get("at"):
+                title += "，决定时间 " + command_at
+        lines = [title, pending[point]["body"]]
+        if point == rules["selection_checkpoint"]:
+            cases = [item["plan"].get("case_status") for item in report["items"].values()
+                     if item["plan"]["timing"] == "after_fix" and item["selected"]]
+            if cases:
+                lines.append("修复后验收计划共 %d 项，其中复用已有用例 %d 项、拟新增 %d 项。" %
+                             (len(cases), cases.count("existing"), cases.count("proposed")))
+        if view["mode"] == "automatic":
+            candidates = set()
+            for item in report["items"].values():
+                if item["plan"]["timing"] != "after_fix" or "jira_status" in item:
+                    continue
+                runs = publication_executions(item, report["context"])
+                if runs:
+                    candidates.add(runs[-1]["repository"] + " " + runs[-1]["target_revision"])
+            if candidates:
+                lines.insert(1, "本轮实测版本为" + "、".join(sorted(candidates)) + "。")
+            lines.append("以上为执行或关联状态核验，业务验收另行核对。")
+        block = "\n".join(lines)
+        covered = next((key for key, record in records.items()
+                        if record["status"] == "verified" and block in record["body"]), None)
+        if covered:
+            pending[point]["existing_publication"] = covered
+            continue
+        blocks[point] = block
+    if not blocks and not history:
+        return
+    ordered = list(blocks)
+    parts = [(stamps.get(cp, (-1, None))[0], block) for cp, block in blocks.items()]
+    body = "\n\n".join(block for _, block in sorted(parts + history, key=lambda pair: pair[0]))
+    snapshots = [pending[cp]["snapshot"] for cp in ordered]
+    if history:
+        snapshots.append(quality.digest([line for _, line in history]))
+    key = "progress-" + quality.digest([state["run_id"], snapshots])[:20]
+    if not ordered:
+        add(key, "comment", "not_attempted", body=body, next_action="assess_new_information",
+            guidance="暂停或交接时按授权核对本轮验证历史，回读普通评论，不代替检查点确认")
+    first = pending[ordered[0]] if ordered else rows[-1]
+    first.update(included_checkpoints=ordered, quality_revision=state["revision"])
+    if key in records:
+        first["existing_publication"] = key
+    else:
+        first["draft_command"] = {"action": "draft", "payload": {"id": key, "body": body}}
+
+
 def actions(base, task, report=None):
     """从既有事实派生工作清单；查询不写草稿、意图或第二份队列。"""
     from workflow import sync_recovery, jira_ownership, station_takeover
@@ -378,7 +492,8 @@ def actions(base, task, report=None):
         if not active and row["status"] != "unknown":
             row["next_action"] = "manual_handoff"
         result.append(dict(row, issue_key=task["issue_key"], run_id=task["run_id"]))
-    publications = report.get("publications", quality.replay(quality.load(base, task))["publications"])
+    state = quality.load(base, task)
+    publications = report["publications"] if "publications" in report else quality.replay(state)["publications"]
     intake_id = takeover_publication_id(base, task, report.get("publications", {}))
     covered = set()
     for key, record in publications.items():
@@ -424,6 +539,8 @@ def actions(base, task, report=None):
                         guidance="有新增协作信息才发布；同轮合并普通草稿，回读后用 publication_decision 关联；无新增信息记录原因和依据，不伪造已发布")
                 if any(record["status"] == "verified" and record["body"] == view["publication_body"] for record in publications.values()):
                     result[-1].update(next_action="manual_handoff", reason="相同正文已回读，但当前确认绑定变化；核对原记录，不重复发送")
+    if active and task.get("stage") != "completed" and enabled and rules.get("publication_mode") == "collaboration":
+        collaboration_draft(result, report, state, rules, add)
     for warning in pending:
         kind = warning["kind"]
         if kind.startswith("comment:") and warning["run_id"] != task["run_id"]:

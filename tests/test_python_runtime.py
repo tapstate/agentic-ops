@@ -153,6 +153,16 @@ class PythonRuntimeTests(unittest.TestCase):
         run(str(install / 'agenticops'), 'station', 'repair', '--station', str(station), use_env=good_env)
         run(str(install / 'agenticops'), 'station', 'doctor', '--station', str(station), use_env=good_env)
         self.assertEqual(preserved, {p: p.read_bytes() for p in preserved})
+        unavailable = self.root / 'unavailable'
+        unavailable.mkdir()
+        (unavailable / 'python3').write_text('#!/bin/sh\nexit 1\n')
+        (unavailable / 'python3').chmod(0o755)
+        refused = run(str(install / 'agenticops'), 'rollback', check=False,
+                      use_env=dict(env, PATH=str(unavailable) + os.pathsep + env['PATH']))
+        self.assertNotEqual(0, refused.returncode)
+        self.assertIn('旧入口需要', refused.stderr)
+        self.assertEqual(target, run('git', '-C', str(install), 'rev-parse', 'HEAD').stdout.strip())
+        self.assertEqual(preserved, {p: p.read_bytes() for p in preserved})
         run(str(install / 'agenticops'), 'rollback', use_env=good_env)
         self.assertEqual(original, run('git', '-C', str(install), 'rev-parse', 'HEAD').stdout.strip())
         run(str(install / 'agenticops'), 'version')

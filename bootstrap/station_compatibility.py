@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from workflow.git_environment import git_environment
 from workflow import station_context
+from bootstrap.station_paths import StationDirectory
 
 MANIFEST_PATH = "contracts/station-state-compatibility.json"
 WITHDRAWAL_STATE_EPOCH = 40
@@ -66,36 +67,62 @@ def manifest_at_ref(product_root, reference):
 
 
 def load_station_registry(product_root, required=False):
-    path = Path(product_root).resolve() / ".local" / "stations.json"
-    if not path.is_file():
-        if required:
-            raise ValueError("工位登记清单缺失，无法确认全部工位已解绑：%s" % path)
-        return []
+    relative = Path(".local/stations.json")
+    path = Path(product_root).resolve() / relative
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        with StationDirectory(product_root) as tree:
+            if not tree.exists(relative):
+                if required:
+                    raise ValueError("工位登记清单缺失，无法确认全部工位已解绑：%s" % path)
+                return []
+            if not tree.is_file(relative):
+                raise ValueError("工位登记清单必须是普通文件：%s" % path)
+            document = json.loads(tree.read_text(relative), object_pairs_hook=station_context._unique_object)
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("工位提示索引无法读取：%s" % error) from error
     stations = document.get("stations") if isinstance(document, dict) else None
-    if (not isinstance(document, dict) or type(document.get("schema_version")) is not int
+    if (not isinstance(document, dict) or set(document) != {"schema_version", "stations"}
+            or type(document.get("schema_version")) is not int
             or document["schema_version"] != 1 or not isinstance(stations, list)):
         raise ValueError("工位提示索引结构无效：%s" % path)
-    if not all(isinstance(item, str) and item for item in stations):
+    if not all(isinstance(item, str) and "\0" not in item and Path(item).is_absolute()
+               and ".." not in Path(item).parts and str(Path(item)) == item for item in stations):
         raise ValueError("工位提示索引包含无效路径：%s" % path)
-    return sorted(set(stations))
+    if len(stations) != len(set(stations)):
+        raise ValueError("工位提示索引包含重复路径：%s" % path)
+    return sorted(stations)
 
 
 def check_jira_backfill(product_root, target_ref):
     # 用树中路径标识版本化功能合同。旧版全局 epoch 清单仍可读取新版安装。
     from workflow import jira_backfill
-    for contract in (jira_backfill.COMPATIBILITY_CONTRACT, jira_backfill.MERGED_CONTRACT):
+    for contract in (jira_backfill.COMPATIBILITY_CONTRACT, jira_backfill.MERGED_CONTRACT,
+                     jira_backfill.ASSISTANCE_CONTRACT):
         if not (Path(product_root) / contract).is_file():
             continue
         tree = subprocess.run(['git', '-C', str(product_root), 'ls-tree', '--name-only', target_ref, '--', contract],
                               capture_output=True, text=True, env=git_environment(read_only=True))
-        if tree.returncode == 0 and tree.stdout.strip() == contract:
+        if tree.returncode:
+            raise ValueError("无法核实目标版本的 Jira 补录合同，产品未切换：%s" % contract)
+        if tree.stdout.strip() == contract:
             continue
+        identities = set()
         for station in load_station_registry(product_root, required=True):
-            problem = jira_backfill.rollback_problem(station, merged_only=contract == jira_backfill.MERGED_CONTRACT)
+            # 仅在原工位可见时，缺少回执文件才能说明没有写入记录。读取后复核整条目录链。
+            try:
+                state = Path(station).relative_to("/") / ".agenticops"
+                with StationDirectory("/") as fs, fs.subdirectory(state):
+                    binding = station_context.read_binding(station)
+                    if binding["product_root"] != str(Path(product_root).resolve()):
+                        raise ValueError("登记工位已绑定其它安装")
+                    if binding["station_id"] in identities:
+                        raise ValueError("工位身份重复")
+                    identities.add(binding["station_id"])
+                    problem = jira_backfill.rollback_problem(
+                        station, merged_only=contract == jira_backfill.MERGED_CONTRACT,
+                        assistance_only=contract == jira_backfill.ASSISTANCE_CONTRACT)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as error:
+                raise ValueError("无法核实登记工位的 Jira 补录回执，产品未切换。%s：%s" % (station, error)) from error
             if problem:
                 raise ValueError('目标版本未声明 %s；产品未切换。%s：%s' % (contract, station, problem))
 
@@ -107,6 +134,9 @@ def check_upgrade(product_root, current_ref, target_ref, operation="update"):
     if (Path(product_root) / "contracts/jira-backfill-state-v1.json").is_file():
         check_jira_backfill(product_root, target_ref)
     if before == after:
+        if operation == "rollback":
+            # 回退不经 installation_update.prepare，也要在切换前区分空清单与清单丢失。
+            load_station_registry(product_root, required=True)
         return []
     stations = load_station_registry(product_root, required=True)
     withdrawal_rollback = operation == "rollback" and after < WITHDRAWAL_STATE_EPOCH <= before

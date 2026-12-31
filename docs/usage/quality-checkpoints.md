@@ -21,7 +21,7 @@ quality.py 的 status/apply 默认省略完整 context、方法定义和历史�
 
 ### 接手已合并的 Jira 交付
 
-从 Jira 的任务范围、PR 关联和 GitHub 原生回读整理全部必需交付项。每项保留仓库、目标分支、最终 Head、实际合并提交和 `merged_at`。范围有歧义时由研发核对。一个 PR 先合入时独立补录已核实的资料，整单状态等所有必需交付达到条件后推进。
+从 Jira 的任务范围、PR 关联和 GitHub 原生回读整理全部必需交付项。每项保留仓库、目标分支、最终 Head、实际合并提交和 `merged_at`。范围有歧义时由研发核对。TapData 缺陷须有符合项目配置的主交付仓，只有测试仓 PR 时仍待补齐主交付。同一仓库同一提交的树回读互相矛盾时，先核实原证据。一个 PR 先合入时独立补录已核实的资料，整单状态等所有必需交付达到条件后推进。
 
 `jira_status.py merged-plan --issue-key <key> --input <文件>` 接受 `snapshot` 和 `acceptance`。前者是本次同连接 Jira 快照，包括实时状态、transitions.fields、字段元数据、当前用户、更新时间和归属标记。后者复用外部验收清单的范围、关联 PR、质量证据与实际确认，Jira 数据统一取本次 `snapshot`。同仓、同目标分支有多条必需 PR 时，各 `repositories` 元素使用 `delivery_target: owner/repo@目标分支#PR编号`，范围、用例及报告沿用该标识。无活动 run 时可直接使用。原工位有同一任务时继续核对归属及当前候选。
 
@@ -54,6 +54,21 @@ quality.py 的 status/apply 默认省略完整 context、方法定义和历史�
 3. 使用原生 Jira 字段编辑后回读，调用 `backfill-readback`，输入原 `operation_id` 和同站点、ID、类型的新 `snapshot`。结果未知先回读原操作，只有明确未执行且读到原字段时才能结清为 `not_written`。独立补录和合并状态转换的回执随工位保存，跨兼容升级按原编号恢复。在途操作先回读再接管或清理。目标版本未声明该回执合同时，先在现版核实并清理该回执再切换。审批、流转及受控版本各有对应入口。
 
 `values` 可按项目允许的逻辑字段提供 `{"value": "Jira 原生值", "source_ref": "决定或事实来源"}`，例如确认后的分类、模块、验收人或实际 PR 链接。补录只填经回读确认的空值；已有不同值时，由研发沿现有字段确认入口决定。多个必需 PR 的证据可一并追加到 Fix Details，原 PR URL 按实际确定的主 PR 记录。
+
+#### 集中预览与协助说明
+
+没有活动运行的独立补录，有可公开的参与依据时在 `backfill-plan` 输入中附 `"assistance":{"participation_ref":"本次参与依据"}`。一起展示字段差异、不可补项、`assistance.body`、投递标记与范围。只对本批确认一次。若无需额外说明、无可公开依据或无评论权限，说明可见性缺口，只预览已授权字段。没有实际增量时不发说明。变更范围或原值变化后重新核实，不能复用旧摘要。同一安装的其他工位已有更新回执时，先刷新 Jira 和预览，不能用新操作号重发过期内容。
+
+1. 沿上文操作写入字段。有说明时，回读还要从原生响应或变更历史核实是谁完成本次操作。在 `snapshot.operation_result` 给出原字段 `operation_id`、`effect=written`、原登录账号 `author_account_id` 和依据 `source_ref`。仅看到相同值或结果仍未知时保留待核实，不发送归因说明。
+2. 当 `field_status=verified` 且 `assistance_status=ready`，按原字段操作号、预览摘要和最新快照调用 `backfill-comment-prepare`。再次核对任务、账号、归属与字段，只发送一次返回的 `native_request`。保留原投递标记。
+3. `backfill-comment-readback` 始终传原字段操作号。创建响应以 `result=created` 和 `snapshot.comment.id` 登记，另按该 ID 独立读取，去掉 `result`，提供不同的 `snapshot.source_ref` 与 `snapshot.comment` 的 ID、作者和完整原生正文。丢失 ID 时查全分页，提供 `snapshot.comments_complete=true` 和 `snapshot.comments`，只有唯一匹配才可结清。确认说明未发出时用 `result=not_written` 与带说明操作号、`effect=not_written` 和来源的 `snapshot.operation_result`，保留字段成功和说明缺失两种结果。
+4. 中断后在原工位运行 `jira_status.py backfill-status --issue-key <key> --dir <原工位>`，只恢复原操作的 `next_step`。不得因超时重复写入或借另一工位重试。以上步骤不生成接管标记、自动工时、合并批准或业务验收。
+
+## 按任务梳理参与和阶段进展
+
+随任务按发生顺序复用 Jira 字段变更、阶段评论、原生工时和关联 PR。每次 `task.py next` 检查到期的 `sync_actions`。在 `publication_review` 中核对 `included_checkpoints` 与 `quality_revision`，使用 `draft_command` 起草同轮新增内容。区分登记时刻、原决定时刻、执行结果、关联状态和业务验收。遇到 `existing_publication` 先读原文。按现行授权和正文合同完成草稿确认、发送、独立回读，再逐项用 `publication_decision` 关联。修复后的失败历史按当时版本与用例单列，不代替当前结果。只有历史待同步且 `included_checkpoints` 为空时，按普通评论确认和回读，不执行检查点关联。无新增信息说明理由，不重复发评论。暂停、失败、交接与重做要保留原结论、依据和待办。不要把缺失时间补成零、把等待计作人时，或将对话、密钥和原始日志写入 Jira。
+
+项目经理按节点核对现象与复现、分析依据、方案和影响版本、验收场景和测试结果、必需 PR 的版本与检查、合并后的修复版本和待办。按任务类型与实际阶段区分未到期、缺失、占位、过期、不可读和冲突。真实四项标记与运行证据支持“正式接管”，仅有已核实变更和对应协助说明支持“仅协助补录”。两者都有按正式接管保留早期协助。可见范围完整且缺证列“无可核实记录”，不能推断原有方式。权限或事实矛盾列待核实。工时与评论条数不能单独证明收益。
 
 ## Jira 原生工具选择与认证
 

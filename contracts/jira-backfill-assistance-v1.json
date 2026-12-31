@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "owner": "workflow/jira_backfill.py",
+  "path": ".agenticops/jira-backfill.json",
+  "pending_kind": "assisted_backfill",
+  "recovery": ["backfill-status", "backfill-readback", "backfill-comment-prepare", "backfill-comment-readback"],
+  "cleanup": "station clean",
+  "rollback": "settle_pending_assistance_first"
+}
